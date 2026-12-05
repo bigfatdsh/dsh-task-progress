@@ -1,0 +1,41 @@
+{
+  "name": "@local/dsh-task-progress",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Harness Web UI 插件：发请求后，在输入框上方显示这次请求大约完成到几成（估计值）。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "progress",
+    "request"
+  ],
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon.svg": "./icon.svg",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

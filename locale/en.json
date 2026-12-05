@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Request progress",
+    "description": "Shows how far the current request has got, as an estimated percentage above the composer, while the agent is working."
+  }
+}
