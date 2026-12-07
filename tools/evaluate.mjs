@@ -350,14 +350,14 @@ behavior('slot registration', 2, () => {
   return result(true, 'conversation.input.dock / order -1')
 })
 
-behavior('idle renders nothing', 2, () => {
+behavior('idle renders nothing', 1, () => {
   const runtime = mount(idleProps)
   const node = runtime.render()
   runtime.unmount()
   return node === null ? result(true, 'null while idle') : result(false, 'renders while idle')
 })
 
-behavior('running bar is determinate and bounded', 3, () => {
+behavior('running bar is determinate and bounded', 2, () => {
   const runtime = mount({ ...idleProps, useSession: session({ running: true }), t: label })
   const node = runtime.render()
   runtime.unmount()
@@ -430,16 +430,50 @@ behavior('done flash and duration learning', 2, () => {
   let now = 5_000_000
   Date.now = () => now
   try {
-    const props = { ...idleProps, useSession: session({ running: true }), t: label, sessionId: 'learn-me' }
+    const props = { ...idleProps, sessionId: 'learn-me', useSession: session({ running: false }), t: label }
     const runtime = mount(props)
+    runtime.render()
+    runtime.props = { ...props, useSession: session({ running: true }) }
     runtime.render()
     now += 30_000
     runtime.props = { ...props, useSession: session({ running: false }) }
     const node = runtime.render()
     runtime.unmount()
     if (node?.props?.['aria-valuenow'] !== 100) return result(false, 'no 100% flash')
-    if (runtime.module.__test.etaOf('learn-me') !== 30_000) return result(false, 'duration not learned')
+    const eta = runtime.module.__test.etaOf('learn-me')
+    if (eta !== 30_000) return result(false, `duration learned as ${eta}`)
     return result(true, '100% then learned 30s')
+  } finally {
+    Date.now = realNow
+  }
+})
+
+behavior('switching Sessions keeps the clock', 2, () => {
+  const realNow = Date.now
+  let now = 6_000_000
+  Date.now = () => now
+  try {
+    const list = (flags) => (selector) => selector({
+      byId: { a: { running: flags.a === true }, b: { running: flags.b === true } },
+    })
+    const props = {
+      ...idleProps,
+      sessionId: 'a',
+      useSession: session({ running: true }),
+      useSessions: list({ a: true, b: true }),
+      t: label,
+    }
+    const runtime = mount(props)
+    runtime.render()
+    now += 30_000
+    // The user clicks Session B: the row remaps. B has been running the whole
+    // time, so the bar must continue at ~30s in rather than restart at 1%.
+    runtime.props = { ...props, sessionId: 'b' }
+    const node = runtime.render()
+    runtime.unmount()
+    const value = node?.props?.['aria-valuenow'] ?? 0
+    if (value < 20) return result(false, `switched at ${value}%, expected the 30s clock to survive`)
+    return result(true, `switched to B at ${value}%`)
   } finally {
     Date.now = realNow
   }

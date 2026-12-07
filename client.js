@@ -60,9 +60,13 @@ window.__ModuleLoader__.load({
      * carries a heartbeat: a reload after a crash (record older than the
      * heartbeat) starts fresh rather than trusting a dead turn.
      */
-    const TURN_STORE_KEY = 'dsh-task-progress.turn.v1'
+    const TURN_STORE_KEY = 'dsh-task-progress.turn.v2'
     const TURN_HEARTBEAT_MS = 30_000
     const TURN_RESUME_MAX_MS = 3_600_000
+    /** How many Sessions' parked turns survive at once. */
+    const TURN_STORE_MAX = 16
+    /** Random per page load: a record from this page needs no heartbeat. */
+    const PAGE_ID = Math.random().toString(36).slice(2, 10)
 
     const zh = {
       'progress.approx': '约 {percent}%',
@@ -115,63 +119,176 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Parked turns, keyed by Session: several can run at the same time. */
+    function readTurnMap() {
+      const store = turnStorage()
+      if (store === undefined) return {}
+      try {
+        const raw = store.getItem(TURN_STORE_KEY)
+        if (raw === null || raw === '') return {}
+        const parsed = JSON.parse(raw)
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+        return parsed
+      } catch {
+        return {}
+      }
+    }
+
+    function writeTurnMap(map) {
+      const store = turnStorage()
+      if (store === undefined) return
+      try {
+        store.setItem(TURN_STORE_KEY, JSON.stringify(map))
+      } catch {
+        // Private mode or quota: the clock simply restarts after a reload.
+      }
+    }
+
+    /** Keep only the most recently touched sessions. */
+    function pruneTurnMap(map) {
+      const keys = Object.keys(map)
+      if (keys.length <= TURN_STORE_MAX) return
+      keys.sort((a, b) => (map[a]?.updatedAt ?? 0) - (map[b]?.updatedAt ?? 0))
+      for (const key of keys.slice(0, keys.length - TURN_STORE_MAX)) delete map[key]
+    }
+
     /**
-     * Start time of a still-running turn in this tab, or 0 to start fresh.
+     * Start time of a still-running turn parked by this tab, or 0 to start fresh.
+     *
+     * A record written by *this* page load is trusted without a heartbeat: the
+     * page never died, the turn just was not on screen. A record from a previous
+     * page load only counts while its heartbeat is fresh, so a reload resumes
+     * and a crash does not.
      *
      * @param sessionId - session the row belongs to.
      */
     function readTurn(sessionId) {
-      const store = turnStorage()
-      if (store === undefined || sessionId === undefined) return 0
-      try {
-        const raw = store.getItem(TURN_STORE_KEY)
-        if (raw === null || raw === '') return 0
-        const saved = JSON.parse(raw)
-        if (saved === null || typeof saved !== 'object') return 0
-        if (saved.sessionId !== String(sessionId)) return 0
-        const startedAt = saved.startedAt
-        const updatedAt = saved.updatedAt
-        if (!Number.isFinite(startedAt) || !Number.isFinite(updatedAt)) return 0
-        const now = Date.now()
-        // No heartbeat for longer than one beat: the page was not alive to
-        // follow this turn, so the stored start no longer describes it.
-        if (now - updatedAt > TURN_HEARTBEAT_MS) return 0
-        if (now - startedAt > TURN_RESUME_MAX_MS) return 0
-        return startedAt
-      } catch {
-        return 0
-      }
+      if (sessionId === undefined) return 0
+      const saved = readTurnMap()[String(sessionId)]
+      if (saved === null || saved === undefined || typeof saved !== 'object') return 0
+      const startedAt = saved.startedAt
+      if (!Number.isFinite(startedAt)) return 0
+      const now = Date.now()
+      if (now - startedAt > TURN_RESUME_MAX_MS) return 0
+      if (saved.pageId === PAGE_ID) return startedAt
+      if (!Number.isFinite(saved.updatedAt)) return 0
+      if (now - saved.updatedAt > TURN_HEARTBEAT_MS) return 0
+      return startedAt
     }
 
     /**
-     * Park (or refresh) the running turn's start.
+     * Park (or refresh) one running turn.
      *
      * @param sessionId - session the row belongs to.
      * @param startedAt - wall-clock start of the turn.
+     * @param exact - whether the start is known rather than guessed.
      */
-    function saveTurn(sessionId, startedAt) {
-      const store = turnStorage()
-      if (store === undefined || sessionId === undefined) return
-      try {
-        store.setItem(TURN_STORE_KEY, JSON.stringify({
-          sessionId: String(sessionId),
-          startedAt,
-          updatedAt: Date.now(),
-        }))
-      } catch {
-        // Private mode or quota: the bar simply restarts after a reload.
+    function saveTurn(sessionId, startedAt, exact = true) {
+      if (sessionId === undefined) return
+      const map = readTurnMap()
+      map[String(sessionId)] = {
+        startedAt,
+        updatedAt: Date.now(),
+        pageId: PAGE_ID,
+        exact,
       }
+      pruneTurnMap(map)
+      writeTurnMap(map)
     }
 
-    /** Forget the running turn: the next page load starts from zero. */
-    function clearTurn() {
-      const store = turnStorage()
-      if (store === undefined) return
-      try {
-        store.removeItem(TURN_STORE_KEY)
-      } catch {
-        // Nothing to clean.
+    /**
+     * Forget one parked turn, or every parked turn when called without a key.
+     *
+     * @param sessionId - session whose turn ended.
+     */
+    function clearTurn(sessionId) {
+      const map = readTurnMap()
+      if (sessionId === undefined) {
+        writeTurnMap({})
+        return
       }
+      const key = String(sessionId)
+      if (map[key] === undefined) return
+      delete map[key]
+      writeTurnMap(map)
+    }
+
+    /**
+     * Turns this page has seen running — whatever Session is on screen.
+     *
+     * This is what keeps the clock alive across a Session switch: the row
+     * unmounts, the tracker does not. `exact` is false when the start had to be
+     * guessed (a turn already running when this page first looked), so a guess
+     * never teaches the average.
+     */
+    const runningSince = new Map()
+    /** `true` once this page has seen at least one sessions snapshot. */
+    let hasLooked = false
+    /** Turns already folded into the average, so neither observer learns twice. */
+    const learnedTurns = new Set()
+
+    /**
+     * Teach the average exactly once per turn.
+     *
+     * @param sessionId - session the turn belonged to.
+     * @param startedAt - wall-clock start of that turn.
+     */
+    function learnTurn(sessionId, startedAt) {
+      const key = `${String(sessionId)}|${startedAt}`
+      if (learnedTurns.has(key)) return
+      learnedTurns.add(key)
+      while (learnedTurns.size > 64) learnedTurns.delete(learnedTurns.values().next().value)
+      learn(sessionId, Date.now() - startedAt)
+    }
+
+    /**
+     * Fold one `sessions` snapshot into the tracker: a Session that is running
+     * gains a start (resumed from a parked record when one is fresh), a Session
+     * that stopped loses one and teaches the average.
+     *
+     * @param byId - `sessions` snapshot `byId`: `{ [sessionId]: { running } }`.
+     */
+    function observeSessions(byId) {
+      if (byId === null || typeof byId !== 'object') return
+      const now = Date.now()
+      const seen = new Set()
+      for (const key of Object.keys(byId)) {
+        const summary = byId[key]
+        if (summary === null || summary === undefined || summary.running !== true) continue
+        seen.add(key)
+        if (runningSince.has(key)) continue
+        const parked = readTurn(key)
+        const startedAt = parked === 0 ? now : parked
+        // A transition watched live is exact; a turn already running on the
+        // first look is only exact when a parked record vouches for it.
+        const exact = parked !== 0 ? true : hasLooked
+        runningSince.set(key, { startedAt, exact })
+        saveTurn(key, startedAt, exact)
+      }
+      for (const [key, turn] of [...runningSince]) {
+        if (seen.has(key)) continue
+        runningSince.delete(key)
+        clearTurn(key)
+        if (turn.exact) learnTurn(key, turn.startedAt)
+      }
+      hasLooked = true
+    }
+
+    /**
+     * Start of the turn running in this Session, registering one when the
+     * tracker has not seen it yet.
+     *
+     * @param sessionId - session the row belongs to.
+     */
+    function startOf(sessionId) {
+      const key = String(sessionId)
+      const tracked = runningSince.get(key)
+      if (tracked !== undefined) return tracked
+      const parked = readTurn(key)
+      const turn = { startedAt: parked === 0 ? Date.now() : parked, exact: parked !== 0 }
+      runningSince.set(key, turn)
+      saveTurn(key, turn.startedAt, turn.exact)
+      return turn
     }
 
     function loadStore() {
@@ -368,17 +485,25 @@ window.__ModuleLoader__.load({
      * @param props - session-scoped slot props: `{ useSession, useProjection,
      *   sessionId, t }`. Every one of them is optional in a degraded host.
      */
-    function RequestProgress({ useSession, useProjection, sessionId, t }) {
+    function RequestProgress({ useSession, useProjection, useSessions, sessionId, t }) {
       // Hooks must run unconditionally: a host without a prop gets an inert one.
       const readSession = typeof useSession === 'function' ? useSession : inert
       const readProjection = typeof useProjection === 'function' ? useProjection : noopProjection
+      const readSessions = typeof useSessions === 'function' ? useSessions : inert
 
       const running = readSession((snapshot) => snapshot.running === true) === true
       const waiting = readSession((snapshot) => snapshot.awaitingFirstTurn === true) === true
       const todos = readProjection('todos') ?? null
+      // Every Session's summary, not just this one: a turn that starts while you
+      // are looking at another Session still gets its clock.
+      const sessionsById = readSessions((snapshot) => snapshot.byId)
 
       const [view, setView] = useState({ percent: 0, phase: 'idle', done: null, total: null })
       const startRef = useRef(0)
+      const exactRef = useRef(false)
+      // Seeded with the first render's value: a turn already running when the
+      // row mounts is not a transition, so its start stays unverified.
+      const prevRunningRef = useRef(running)
       const highRef = useRef(0)
       const sessionRef = useRef(sessionId)
       const todosRef = useRef(todos)
@@ -386,7 +511,14 @@ window.__ModuleLoader__.load({
       const etaRef = useRef(ETA_DEFAULT)
       todosRef.current = todos
 
+      // Keep the tracker fed before the clock reads it.
       useEffect(() => {
+        observeSessions(sessionsById)
+      }, [sessionsById])
+
+      useEffect(() => {
+        const wasRunning = prevRunningRef.current
+        prevRunningRef.current = running
         // A different Session means a different clock.
         if (sessionRef.current !== sessionId) {
           sessionRef.current = sessionId
@@ -396,9 +528,11 @@ window.__ModuleLoader__.load({
 
         if (running) {
           if (startRef.current === 0) {
-            const resumed = readTurn(sessionId)
-            startRef.current = resumed === 0 ? Date.now() : resumed
-            saveTurn(sessionId, startRef.current)
+            const turn = startOf(sessionId)
+            startRef.current = turn.startedAt
+            // A transition this row watched (idle → running) is exact even when
+            // the tracker had to guess.
+            exactRef.current = turn.exact || wasRunning === false
           }
           let lastBeat = Date.now()
           highRef.current = 0
@@ -412,7 +546,7 @@ window.__ModuleLoader__.load({
             const now = Date.now()
             if (now - lastBeat > TURN_HEARTBEAT_MS) {
               lastBeat = now
-              saveTurn(sessionId, startRef.current)
+              saveTurn(sessionId, startRef.current, exactRef.current)
             }
             const elapsed = now - startRef.current
             const eta = etaRef.current
@@ -455,7 +589,7 @@ window.__ModuleLoader__.load({
           const onVisibility = () => {
             if (typeof document !== 'undefined' && document.hidden) {
               stopTick()
-              if (startRef.current !== 0) saveTurn(sessionId, startRef.current)
+              if (startRef.current !== 0) saveTurn(sessionId, startRef.current, exactRef.current)
             } else {
               step()
               startTick()
@@ -464,7 +598,7 @@ window.__ModuleLoader__.load({
           // A reload fires `pagehide`, not `unmount`: refresh the park here so
           // the next page load still sees a fresh record.
           const onPageHide = () => {
-            if (startRef.current !== 0) saveTurn(sessionId, startRef.current)
+            if (startRef.current !== 0) saveTurn(sessionId, startRef.current, exactRef.current)
           }
 
           step()
@@ -483,6 +617,9 @@ window.__ModuleLoader__.load({
             if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
               window.removeEventListener('pagehide', onPageHide)
             }
+            // Switching Sessions unmounts this row: park the turn so coming back
+            // resumes the clock instead of starting over.
+            if (startRef.current !== 0) saveTurn(sessionId, startRef.current, exactRef.current)
           }
         }
 
@@ -490,8 +627,9 @@ window.__ModuleLoader__.load({
         const startedAt = startRef.current
         if (startedAt === 0) return undefined
         startRef.current = 0
-        clearTurn()
-        learn(sessionId, Date.now() - startedAt)
+        clearTurn(sessionId)
+        // `learnTurn` dedupes, so the tracker may also fold this same turn.
+        if (exactRef.current) learnTurn(sessionId, startedAt)
         highRef.current = 0
         setView({ percent: 100, phase: 'done', done: null, total: null })
         const hold = setTimeout(() => setView({ percent: 0, phase: 'idle', done: null, total: null }), HOLD_MS)
@@ -678,7 +816,22 @@ window.__ModuleLoader__.load({
     return {
       inject,
       apply,
-      __test: { estimate, learn, etaOf, todoProgress, blend, clock, readTurn, saveTurn, clearTurn, etas },
+      __test: {
+        estimate,
+        learn,
+        etaOf,
+        todoProgress,
+        blend,
+        clock,
+        readTurn,
+        saveTurn,
+        clearTurn,
+        observeSessions,
+        startOf,
+        learnTurn,
+        runningSince,
+        etas,
+      },
     }
   },
 })

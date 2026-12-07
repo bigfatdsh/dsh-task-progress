@@ -268,8 +268,12 @@ test('a finished turn flashes 100 and learns its duration', () => {
   let now = 1_000_000
   Date.now = () => now
   try {
-    const props = { ...idle, useSession: session({ running: true }), t: label }
+    // A real turn: idle, then running, then finished.
+    const props = { ...idle, useSession: session({ running: false }), t: label }
     const runtime = mount(props)
+    assert.equal(runtime.settle(), null, 'idle first')
+
+    runtime.props = { ...props, useSession: session({ running: true }) }
     const running = runtime.settle()
     assert.ok(running.props['aria-valuenow'] >= 1)
 
@@ -280,6 +284,41 @@ test('a finished turn flashes 100 and learns its duration', () => {
     assert.equal(node.props['aria-valuenow'], 100)
     assert.equal(node.props['aria-valuetext'], 'progress.done')
     assert.equal(runtime.module.__test.etaOf('s1'), 20_000, 'the turn duration is learned')
+    runtime.unmount()
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('switching Sessions keeps the clock of a turn that started elsewhere', () => {
+  const realNow = Date.now
+  let now = 2_000_000
+  Date.now = () => now
+  try {
+    const sessions = (flags) => (selector) => selector({
+      byId: {
+        a: { running: flags.a === true },
+        b: { running: flags.b === true },
+      },
+    })
+    // Watching Session A, while B is already running in the background.
+    const props = {
+      ...idle,
+      sessionId: 'a',
+      useSession: session({ running: true }),
+      useSessions: sessions({ a: true, b: true }),
+      t: label,
+    }
+    const runtime = mount(props)
+    assert.ok(runtime.settle() !== null)
+
+    now += 30_000
+    // Switch to B: the row remaps, but the tracker has been counting B since
+    // the first snapshot, so the bar picks up 30s in, not at 1%.
+    runtime.props = { ...props, sessionId: 'b' }
+    const node = runtime.settle()
+    const value = node?.props?.['aria-valuenow'] ?? 0
+    assert.ok(value > 20, `B resumed at ${value}% after a 30s switch`)
     runtime.unmount()
   } finally {
     Date.now = realNow
@@ -322,7 +361,7 @@ test('the clock is locale-neutral m:ss and guards bad input', () => {
   }
 })
 
-test('the parked turn start resumes only while fresh', () => {
+test('the parked turn start survives a switch and a reload, but not a crash', () => {
   const realNow = Date.now
   let now = 30_000_000
   Date.now = () => now
@@ -332,20 +371,35 @@ test('the parked turn start resumes only while fresh', () => {
     setItem: (key, value) => void store.set(key, String(value)),
     removeItem: (key) => void store.delete(key),
   }
+  const KEY = 'dsh-task-progress.turn.v2'
   try {
     const { saveTurn, readTurn, clearTurn } = pure()
     assert.equal(readTurn('s1'), 0, 'nothing parked yet')
+
+    // Same page load: a parked turn stays trustworthy — this is the Session
+    // switch case, where the row may be gone for minutes.
     saveTurn('s1', now)
     assert.equal(readTurn('s1'), now, 'fresh record resumes')
     assert.equal(readTurn('s2'), 0, 'another session does not resume')
-    now += 12_000
-    saveTurn('s1', now - 12_000)
-    assert.equal(readTurn('s1'), now - 12_000, 'heartbeat keeps it fresh')
     now += 10 * 60_000
-    assert.equal(readTurn('s1'), 0, 'stale record is ignored')
+    assert.equal(readTurn('s1'), now - 10 * 60_000, 'same page keeps the clock')
+
+    // Another page load: only a fresh heartbeat vouches for the turn.
+    const other = (updatedAt) => JSON.stringify({
+      s3: { startedAt: now - 60_000, updatedAt, pageId: 'previous-page' },
+    })
+    store.set(KEY, other(now - 10 * 60_000))
+    assert.equal(readTurn('s3'), 0, 'a record without a heartbeat is ignored')
+    store.set(KEY, other(now - 5_000))
+    assert.equal(readTurn('s3'), now - 60_000, 'a fresh heartbeat resumes the turn')
+
     saveTurn('s1', now)
+    clearTurn('s1')
+    assert.equal(readTurn('s1'), 0, 'clearing forgets that session only')
+    saveTurn('s1', now)
+    saveTurn('s4', now)
     clearTurn()
-    assert.equal(readTurn('s1'), 0, 'clearing forgets the turn')
+    assert.equal(readTurn('s1') + readTurn('s4'), 0, 'clearing without a key forgets all')
   } finally {
     Date.now = realNow
     delete globalThis.sessionStorage
