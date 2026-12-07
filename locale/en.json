@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Request progress",
-    "description": "Shows how far the current request has got, as an estimated percentage above the composer, while the agent is working."
+    "description": "A slim bar above the composer: it follows the todo list's completion ratio when the agent keeps one, and falls back to the session's average turn duration when it does not. Nothing is shown while idle."
   }
 }

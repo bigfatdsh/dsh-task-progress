@@ -1,14 +1,25 @@
 /**
- * Client half of the request-progress bundle (Harness Web UI).
+ * Client half of the task-progress bundle (DeepSeek Harness Web UI).
  *
- * Shows one slim bar above the composer while the agent is working on your
- * request: "约 42%". The number is an estimate, not a measurement — an agent
- * turn has no known total amount of work, so the plugin estimates from elapsed
- * time against the session's own average turn duration and re-learns that
- * average after every turn. Nothing is shown while the agent is idle.
+ * One slim row above the composer while the agent works on your request:
  *
- * Deliberately independent of task lists: no checklist, no item names, no
- * per-item status. Just the request's progress.
+ *   ▓▓▓▓▓▓░░░░  约 62% · 3/7
+ *
+ * The percentage is an estimate, not a measurement — an agent turn has no known
+ * total amount of work. Two independent signals are folded into one number:
+ *
+ *   1. the Session's own `todos` projection (what the model planned to do and
+ *      how many items it has finished), and
+ *   2. elapsed time against the session's average turn duration, which the row
+ *      re-learns after every turn.
+ *
+ * With a todo list the bar tracks real work and the count is shown; without one
+ * it degrades to the time curve. Progress never walks backwards inside a turn,
+ * nothing is rendered while the agent is idle, and the row shows "完成" for a
+ * moment when the turn ends.
+ *
+ * Deliberately independent of the built-in Todo card: no checklist, no item
+ * names, no per-item status — just how far this request has got.
  */
 window.__ModuleLoader__.load({
   id: '@local/dsh-task-progress',
@@ -20,32 +31,200 @@ window.__ModuleLoader__.load({
     /** Dictionary namespace; also the `locale` field of the slot registration. */
     const NS = 'task-progress'
     /**
-     * Slot that stacks full-width rows above the composer card. A full-width row
-     * cannot be squeezed out by the pills in the dock row, so the bar stays
-     * visible on a phone as well as on Windows.
+     * Slot that stacks full-width rows above the composer card, shared with the
+     * built-in Todo card (`order: 0`) and the queue dock (`order: 20`). Running
+     * before both keeps this meter on top of the stack.
      */
     const SLOT = 'conversation.input.dock'
+    const ORDER = -1
     /** How long the finished state stays on screen after a turn ends. */
-    const HOLD_MS = 4_000
+    const HOLD_MS = 3_000
+    /** Repaint cadence: the bar is an estimate, one step per second is plenty. */
+    const TICK_MS = 1_000
     /** First guess for a session with no measured turns yet. */
-    const ETA_DEFAULT = 40_000
-    const ETA_MIN = 8_000
-    const ETA_MAX = 600_000
+    const ETA_DEFAULT = 45_000
+    const ETA_MIN = 6_000
+    const ETA_MAX = 900_000
+    /** Persisted per-session averages: enough to keep the first bar honest. */
+    const ETA_STORE_KEY = 'dsh-task-progress.eta.v1'
+    const ETA_STORE_MAX = 24
+    /** In-memory bound; a long-lived page must not accumulate sessions forever. */
+    const ETA_MEMORY_MAX = 64
+    /** Curve sharpness: ~53% at the expected half-way point, ~77% at the ETA. */
+    const CURVE_K = 1.6
+    /** A determinate bar that overruns its ETA this hard is stalling. */
+    const STALL_FACTOR = 2.5
+    /**
+     * The running turn's start is parked in `sessionStorage` so a page reload
+     * mid-turn resumes the clock instead of restarting it at 1%. The record
+     * carries a heartbeat: a reload after a crash (record older than the
+     * heartbeat) starts fresh rather than trusting a dead turn.
+     */
+    const TURN_STORE_KEY = 'dsh-task-progress.turn.v1'
+    const TURN_HEARTBEAT_MS = 30_000
+    const TURN_RESUME_MAX_MS = 3_600_000
 
     const zh = {
       'progress.approx': '约 {percent}%',
+      'progress.count': '{done}/{total}',
       'progress.done': '完成',
+      'progress.preparing': '准备中',
+      'progress.finishing': '收尾中',
+      'progress.stalled': '仍在处理',
+      'progress.title': '本次请求',
+      'progress.eta': '预计',
+      'progress.aria': '请求进度',
     }
     const en = {
       'progress.approx': '~{percent}%',
+      'progress.count': '{done}/{total}',
       'progress.done': 'Done',
+      'progress.preparing': 'Starting',
+      'progress.finishing': 'Finishing',
+      'progress.stalled': 'Still working',
+      'progress.title': 'This request',
+      'progress.eta': 'eta',
+      'progress.aria': 'Request progress',
     }
 
     /**
-     * Per-session average turn duration in ms. Module memory only: it survives
-     * turns but resets with the page, which is exactly the intended lifetime.
+     * Per-session average turn duration in ms. Module memory survives turns and
+     * Session switches; `localStorage` carries it across page reloads so a long
+     * turn is not re-estimated from scratch after a refresh.
      */
     const etas = new Map()
+    let storeLoaded = false
+
+    /** Read one value without letting a broken/hostile storage break the row. */
+    function storage() {
+      try {
+        if (typeof localStorage === 'undefined') return undefined
+        return localStorage
+      } catch {
+        return undefined
+      }
+    }
+
+    /** `sessionStorage`, or undefined when the host has none (or blocks it). */
+    function turnStorage() {
+      try {
+        if (typeof sessionStorage === 'undefined') return undefined
+        return sessionStorage
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * Start time of a still-running turn in this tab, or 0 to start fresh.
+     *
+     * @param sessionId - session the row belongs to.
+     */
+    function readTurn(sessionId) {
+      const store = turnStorage()
+      if (store === undefined || sessionId === undefined) return 0
+      try {
+        const raw = store.getItem(TURN_STORE_KEY)
+        if (raw === null || raw === '') return 0
+        const saved = JSON.parse(raw)
+        if (saved === null || typeof saved !== 'object') return 0
+        if (saved.sessionId !== String(sessionId)) return 0
+        const startedAt = saved.startedAt
+        const updatedAt = saved.updatedAt
+        if (!Number.isFinite(startedAt) || !Number.isFinite(updatedAt)) return 0
+        const now = Date.now()
+        // No heartbeat for longer than one beat: the page was not alive to
+        // follow this turn, so the stored start no longer describes it.
+        if (now - updatedAt > TURN_HEARTBEAT_MS) return 0
+        if (now - startedAt > TURN_RESUME_MAX_MS) return 0
+        return startedAt
+      } catch {
+        return 0
+      }
+    }
+
+    /**
+     * Park (or refresh) the running turn's start.
+     *
+     * @param sessionId - session the row belongs to.
+     * @param startedAt - wall-clock start of the turn.
+     */
+    function saveTurn(sessionId, startedAt) {
+      const store = turnStorage()
+      if (store === undefined || sessionId === undefined) return
+      try {
+        store.setItem(TURN_STORE_KEY, JSON.stringify({
+          sessionId: String(sessionId),
+          startedAt,
+          updatedAt: Date.now(),
+        }))
+      } catch {
+        // Private mode or quota: the bar simply restarts after a reload.
+      }
+    }
+
+    /** Forget the running turn: the next page load starts from zero. */
+    function clearTurn() {
+      const store = turnStorage()
+      if (store === undefined) return
+      try {
+        store.removeItem(TURN_STORE_KEY)
+      } catch {
+        // Nothing to clean.
+      }
+    }
+
+    function loadStore() {
+      if (storeLoaded) return
+      storeLoaded = true
+      const store = storage()
+      if (store === undefined) return
+      try {
+        const raw = store.getItem(ETA_STORE_KEY)
+        if (raw === null || raw === '') return
+        const parsed = JSON.parse(raw)
+        if (parsed === null || typeof parsed !== 'object') return
+        for (const [key, value] of Object.entries(parsed)) {
+          if (typeof value !== 'number' || !Number.isFinite(value)) continue
+          etas.set(key, clampEta(value))
+        }
+      } catch {
+        // A corrupt entry is not worth a console error: the next turn re-learns.
+      }
+    }
+
+    function saveStore() {
+      const store = storage()
+      if (store === undefined) return
+      try {
+        const entries = [...etas.entries()].slice(-ETA_STORE_MAX)
+        store.setItem(ETA_STORE_KEY, JSON.stringify(Object.fromEntries(entries)))
+      } catch {
+        // Quota or private mode: the in-memory average still works.
+      }
+    }
+
+    /**
+     * Clamp an average into the range a human turn can plausibly take.
+     *
+     * @param value - candidate average in ms.
+     */
+    function clampEta(value) {
+      return Math.min(ETA_MAX, Math.max(ETA_MIN, value))
+    }
+
+    /**
+     * Store one average, keeping the map bounded and newest-last (LRU order):
+     * a session that is learned again moves to the tail and survives pruning.
+     *
+     * @param sessionId - session key.
+     * @param value - clamped average in ms.
+     */
+    function remember(sessionId, value) {
+      etas.delete(sessionId)
+      etas.set(sessionId, value)
+      while (etas.size > ETA_MEMORY_MAX) etas.delete(etas.keys().next().value)
+    }
 
     /**
      * Fold one finished turn into the session's average.
@@ -55,9 +234,12 @@ window.__ModuleLoader__.load({
      */
     function learn(sessionId, durationMs) {
       if (!Number.isFinite(durationMs) || durationMs < 500) return
+      loadStore()
       const previous = etas.get(sessionId)
-      const next = previous === undefined ? durationMs : previous * 0.6 + durationMs * 0.4
-      etas.set(sessionId, Math.min(ETA_MAX, Math.max(ETA_MIN, next)))
+      // 0.5/0.5: a long stall must move the average within one or two turns.
+      const next = previous === undefined ? durationMs : previous * 0.5 + durationMs * 0.5
+      remember(sessionId, clampEta(next))
+      saveStore()
     }
 
     /**
@@ -66,48 +248,115 @@ window.__ModuleLoader__.load({
      * @param sessionId - session key.
      */
     function etaOf(sessionId) {
+      loadStore()
       return etas.get(sessionId) ?? ETA_DEFAULT
     }
 
     /**
-     * Estimated completion of a running turn.
+     * Estimated completion of a running turn from elapsed time alone.
      *
-     * Linear up to the half-way mark, then decelerating: a turn that runs longer
-     * than expected keeps creeping forward instead of freezing on one number.
-     * Never returns 100 while running; the finished state is the real signal.
+     * A pure exponential approach: ~53% at half the expected duration, ~77% at
+     * the full ETA, ~93% at twice it. Strictly increasing, never reaching 100 —
+     * "done" belongs to the real turn end, not to arithmetic.
      *
      * @param elapsedMs - time since the turn started.
      * @param etaMs - expected total duration.
      */
     function estimate(elapsedMs, etaMs) {
-      const ratio = Math.max(0, elapsedMs) / Math.max(1000, etaMs)
-      if (ratio <= 0.5) return Math.max(1, Math.min(97, Math.round(ratio * 100)))
-      return Math.min(97, Math.round(50 + 47 * (1 - Math.exp(-(ratio - 0.5) * 1.6))))
+      const eta = Math.max(1000, Number.isFinite(etaMs) ? etaMs : ETA_DEFAULT)
+      const ratio = Math.max(0, Number.isFinite(elapsedMs) ? elapsedMs : 0) / eta
+      const percent = 97 * (1 - Math.exp(-CURVE_K * ratio))
+      return Math.min(97, Math.max(1, Math.round(percent)))
+    }
+
+    /**
+     * Real progress read off the session's `todos` projection.
+     *
+     * Completed items count fully, the in-progress one counts half: a five-item
+     * list with two done and one running reads as 50%, not 40%, because the
+     * running item is being worked on right now.
+     *
+     * @param todos - `todos` projection value (`null` before the first write).
+     * @returns `{ percent, done, active, total }`, or `null` without a list.
+     */
+    function todoProgress(todos) {
+      if (!Array.isArray(todos) || todos.length === 0) return null
+      let score = 0
+      let done = 0
+      let active = 0
+      for (const item of todos) {
+        if (item === null || typeof item !== 'object') continue
+        if (item.status === 'completed') {
+          score += 1
+          done += 1
+        } else if (item.status === 'in_progress') {
+          score += 0.5
+          active += 1
+        }
+      }
+      const total = todos.length
+      return { percent: Math.round((score / total) * 100), done, active, total }
+    }
+
+    /**
+     * Merge the two signals into one number.
+     *
+     * The todo list knows *what* is left, the clock knows *how long* the rest
+     * tends to take. Weighting the list higher keeps the bar honest, keeping a
+     * quarter of the clock keeps it moving while one item takes a while.
+     *
+     * @param timePercent - estimate from elapsed time.
+     * @param state - `todoProgress` result or `null`.
+     */
+    function blend(timePercent, state) {
+      if (state === null) return timePercent
+      return Math.min(97, Math.max(1, Math.round(state.percent * 0.75 + timePercent * 0.25)))
+    }
+
+    /**
+     * Locale-neutral `m:ss` clock for the tooltip.
+     *
+     * @param ms - duration in ms.
+     */
+    function clock(ms) {
+      const total = Number.isFinite(ms) ? Math.max(0, Math.round(ms / 1000)) : 0
+      const minutes = Math.floor(total / 60)
+      const seconds = total % 60
+      return `${minutes}:${String(seconds).padStart(2, '0')}`
+    }
+
+    /** Identity fallback for a host that did not hand the entry a `t`. */
+    function identity(key) {
+      return key
     }
 
     /**
      * One bar + label row.
      *
-     * @param percent - 0..100 completion guess.
-     * @param label - text beside the bar.
-     * @param complete - finished style.
+     * @param props - render inputs.
      */
-    function bar(percent, label, complete) {
+    function bar({ percent, label, title, state, ariaLabel }) {
+      const indeterminate = percent === null
       return h(
         'div',
         {
-          className: complete ? 'dsh-rp is-done' : 'dsh-rp',
+          className: `dsh-rp is-${state}`,
           role: 'progressbar',
+          'aria-label': ariaLabel ?? label,
           'aria-valuemin': 0,
           'aria-valuemax': 100,
-          'aria-valuenow': percent,
+          'aria-valuenow': indeterminate ? undefined : percent,
           'aria-valuetext': label,
-          title: label,
+          title,
         },
         h(
           'span',
           { className: 'dsh-rp-track', 'aria-hidden': true },
-          h('span', { className: 'dsh-rp-fill', style: { width: `${percent}%` } }),
+          h('span', {
+            className: 'dsh-rp-fill',
+            // Compositor-only animation: no layout on every tick.
+            style: indeterminate ? undefined : { transform: `scaleX(${percent / 100})` },
+          }),
         ),
         h('span', { className: 'dsh-rp-label' }, label),
       )
@@ -116,46 +365,194 @@ window.__ModuleLoader__.load({
     /**
      * The dock entry: one row while the agent works, nothing otherwise.
      *
-     * @param props - session-scoped slot props: `{ useSession, sessionId, t }`.
+     * @param props - session-scoped slot props: `{ useSession, useProjection,
+     *   sessionId, t }`. Every one of them is optional in a degraded host.
      */
-    function RequestProgress({ useSession, sessionId, t }) {
-      const running = useSession((snapshot) => snapshot.running === true)
-      const [version, setVersion] = useState(0)
+    function RequestProgress({ useSession, useProjection, sessionId, t }) {
+      // Hooks must run unconditionally: a host without a prop gets an inert one.
+      const readSession = typeof useSession === 'function' ? useSession : inert
+      const readProjection = typeof useProjection === 'function' ? useProjection : noopProjection
+
+      const running = readSession((snapshot) => snapshot.running === true) === true
+      const waiting = readSession((snapshot) => snapshot.awaitingFirstTurn === true) === true
+      const todos = readProjection('todos') ?? null
+
+      const [view, setView] = useState({ percent: 0, phase: 'idle', done: null, total: null })
       const startRef = useRef(0)
-      const doneRef = useRef(0)
-      void version // re-render tick: the bar advances while the turn runs
+      const highRef = useRef(0)
+      const sessionRef = useRef(sessionId)
+      const todosRef = useRef(todos)
+      const startTodosRef = useRef(undefined)
+      const etaRef = useRef(ETA_DEFAULT)
+      todosRef.current = todos
 
       useEffect(() => {
-        if (running) {
-          if (startRef.current === 0) startRef.current = Date.now()
-          const tick = setInterval(() => setVersion((n) => n + 1), 500)
-          return () => clearInterval(tick)
-        }
-        if (startRef.current !== 0) {
-          learn(sessionId, Date.now() - startRef.current)
+        // A different Session means a different clock.
+        if (sessionRef.current !== sessionId) {
+          sessionRef.current = sessionId
           startRef.current = 0
-          doneRef.current = Date.now()
-          setVersion((n) => n + 1)
-          const hold = setTimeout(() => setVersion((n) => n + 1), HOLD_MS)
-          return () => clearTimeout(hold)
+          highRef.current = 0
         }
-        return undefined
+
+        if (running) {
+          if (startRef.current === 0) {
+            const resumed = readTurn(sessionId)
+            startRef.current = resumed === 0 ? Date.now() : resumed
+            saveTurn(sessionId, startRef.current)
+          }
+          let lastBeat = Date.now()
+          highRef.current = 0
+          etaRef.current = etaOf(sessionId)
+          // A list left over from the previous turn reads "5/5 done" the moment
+          // this one starts. Trust it only once the model rewrites it.
+          startTodosRef.current = todosRef.current
+
+          let timer = 0
+          const step = () => {
+            const now = Date.now()
+            if (now - lastBeat > TURN_HEARTBEAT_MS) {
+              lastBeat = now
+              saveTurn(sessionId, startRef.current)
+            }
+            const elapsed = now - startRef.current
+            const eta = etaRef.current
+            const list = todosRef.current
+            const raw = todoProgress(list)
+            const stale = raw !== null && raw.done === raw.total && list === startTodosRef.current
+            const state = stale ? null : raw
+            const timePercent = estimate(elapsed, eta)
+            const percent = Math.max(highRef.current, blend(timePercent, state))
+            highRef.current = percent
+            const phase = state === null && elapsed > eta * STALL_FACTOR
+              ? 'stalled'
+              : percent >= 97 ? 'finishing' : 'running'
+            const done = state === null ? null : state.done
+            const total = state === null ? null : state.total
+            setView((previous) => (
+              previous.percent === percent
+              && previous.phase === phase
+              && previous.done === done
+              && previous.total === total
+                ? previous
+                : { percent, phase, done, total }
+            ))
+          }
+          const startTick = () => {
+            if (timer === 0 && typeof window !== 'undefined' && typeof window.setInterval === 'function') {
+              timer = window.setInterval(step, TICK_MS)
+            }
+          }
+          const stopTick = () => {
+            if (timer !== 0) {
+              if (typeof window !== 'undefined' && typeof window.clearInterval === 'function') {
+                window.clearInterval(timer)
+              }
+              timer = 0
+            }
+          }
+          // A hidden tab has no observer: stop the clock's repaints, then catch
+          // up in one step when the page comes back.
+          const onVisibility = () => {
+            if (typeof document !== 'undefined' && document.hidden) {
+              stopTick()
+              if (startRef.current !== 0) saveTurn(sessionId, startRef.current)
+            } else {
+              step()
+              startTick()
+            }
+          }
+          // A reload fires `pagehide`, not `unmount`: refresh the park here so
+          // the next page load still sees a fresh record.
+          const onPageHide = () => {
+            if (startRef.current !== 0) saveTurn(sessionId, startRef.current)
+          }
+
+          step()
+          startTick()
+          if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', onVisibility)
+          }
+          if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('pagehide', onPageHide)
+          }
+          return () => {
+            stopTick()
+            if (typeof document !== 'undefined') {
+              document.removeEventListener('visibilitychange', onVisibility)
+            }
+            if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+              window.removeEventListener('pagehide', onPageHide)
+            }
+          }
+        }
+
+        // Turn ended: learn its duration, flash 100%, then get out of the way.
+        const startedAt = startRef.current
+        if (startedAt === 0) return undefined
+        startRef.current = 0
+        clearTurn()
+        learn(sessionId, Date.now() - startedAt)
+        highRef.current = 0
+        setView({ percent: 100, phase: 'done', done: null, total: null })
+        const hold = setTimeout(() => setView({ percent: 0, phase: 'idle', done: null, total: null }), HOLD_MS)
+        return () => clearTimeout(hold)
       }, [running, sessionId])
 
-      if (running) {
-        const elapsed = startRef.current === 0 ? 0 : Date.now() - startRef.current
-        const percent = estimate(elapsed, etaOf(sessionId))
-        return bar(percent, t('progress.approx', { percent }), false)
+      const tFn = typeof t === 'function' ? t : identity
+
+      if (view.phase === 'done') {
+        return bar({
+          percent: 100,
+          label: tFn('progress.done'),
+          title: tFn('progress.done'),
+          state: 'done',
+          ariaLabel: tFn('progress.aria'),
+        })
       }
-      if (doneRef.current !== 0 && Date.now() - doneRef.current < HOLD_MS) {
-        return bar(100, t('progress.done'), true)
+      if (!running) return null
+      if (waiting) {
+        return bar({
+          percent: null,
+          label: tFn('progress.preparing'),
+          title: tFn('progress.title'),
+          state: 'waiting',
+          ariaLabel: tFn('progress.aria'),
+        })
       }
-      return null
+
+      const elapsed = startRef.current === 0 ? 0 : Date.now() - startRef.current
+      const eta = etaRef.current
+      const approx = tFn('progress.approx', { percent: view.percent })
+      const count = view.total === null
+        ? ''
+        : ` · ${tFn('progress.count', { done: view.done, total: view.total })}`
+      const lead = view.phase === 'stalled'
+        ? tFn('progress.stalled')
+        : view.phase === 'finishing' ? tFn('progress.finishing') : ''
+      const label = lead === '' ? `${approx}${count}` : `${lead} · ${approx}`
+      // With a todo list the number comes from the list, so an ETA next to it
+      // would describe a different estimate: show the count instead.
+      const title = view.total === null
+        ? `${tFn('progress.title')} · ${clock(elapsed)} / ${tFn('progress.eta')} ${clock(eta)}`
+        : `${tFn('progress.title')} · ${clock(elapsed)} · ${tFn('progress.count', { done: view.done, total: view.total })}`
+
+      return bar({ percent: view.percent, label, title, state: view.phase, ariaLabel: tFn('progress.aria') })
+    }
+
+    /** No Session binding in this host: never running. */
+    function inert() {
+      return undefined
+    }
+
+    /** No projection registry in this host: no todo list. */
+    function noopProjection() {
+      return undefined
     }
 
     /**
      * Colors come from theme tokens only: no literal palette, so light/dark and
-     * every host accent switch with the app instead of against it.
+     * every host accent switch with the app instead of against it. Width mirrors
+     * the built-in Todo card's geometry so both rows share one left edge.
      */
     const style = `
 .dsh-rp {
@@ -163,15 +560,32 @@ window.__ModuleLoader__.load({
   display: flex;
   align-items: center;
   gap: 8px;
-  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 0px) - 4 * var(--dsh-composer-dock-inset, 0px));
-  max-width: calc(var(--dsh-composer-card-max-width, 720px) - 4 * var(--dsh-composer-dock-inset, 0px));
+  flex: none;
+  width: calc(
+    100% -
+    var(--dsh-composer-side-clearance, 16px) -
+    var(--dsh-composer-side-clearance, 16px) -
+    var(--dsh-composer-dock-inset, 8px) -
+    var(--dsh-composer-dock-inset, 8px) -
+    var(--dsh-composer-dock-inset, 8px)
+  );
+  max-width: calc(
+    var(--dsh-composer-card-max-width, 720px) -
+    var(--dsh-composer-dock-inset, 8px) -
+    var(--dsh-composer-dock-inset, 8px) -
+    var(--dsh-composer-dock-inset, 8px)
+  );
   margin: 0 auto;
   padding: 0 2px;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+  /* The composer's secondary type scale: follows the appearance font setting
+     instead of pinning a pixel size the user cannot change. */
+  font-family: inherit;
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: calc(18px + var(--dsh-content-font-delta-secondary, 0px));
   white-space: nowrap;
   user-select: none;
+  animation: dsh-rp-in .18s ease-out;
 }
 .dsh-rp-track {
   position: relative;
@@ -183,24 +597,49 @@ window.__ModuleLoader__.load({
   overflow: hidden;
 }
 .dsh-rp-fill {
+  position: absolute;
+  inset: 0;
   display: block;
-  height: 100%;
   border-radius: 2px;
   background: var(--dsw-alias-brand-primary);
-  transition: width .4s ease;
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform .45s cubic-bezier(.22, .61, .36, 1);
 }
-.dsh-rp.is-done .dsh-rp-fill {
-  background: var(--dsw-alias-state-success-primary);
+.dsh-rp.is-done .dsh-rp-fill { background: var(--dsw-alias-state-success-primary); }
+.dsh-rp.is-waiting .dsh-rp-fill {
+  width: 45%;
+  transform: none;
+  animation: dsh-rp-sweep 1.6s ease-in-out infinite;
 }
 .dsh-rp-label {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-variant-numeric: tabular-nums;
+  letter-spacing: .01em;
+}
+@keyframes dsh-rp-in {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes dsh-rp-sweep {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(240%); }
 }
 @media (max-width: 420px) {
   .dsh-rp-track { width: 88px; }
 }
 @media (prefers-reduced-motion: reduce) {
+  .dsh-rp { animation: none; }
   .dsh-rp-fill { transition: none; }
+  .dsh-rp.is-waiting .dsh-rp-fill {
+    width: 60%;
+    transform: none;
+    animation: none;
+    opacity: .55;
+  }
 }
 `
 
@@ -214,6 +653,9 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       ctx.effect(() => {
         if (typeof document === 'undefined') return () => {}
+        // A reload of the bundle (HMR, re-apply) replaces the old sheet instead
+        // of stacking a second copy of the same rules.
+        document.getElementById('dsh-task-progress-style')?.remove()
         const node = document.createElement('style')
         node.id = 'dsh-task-progress-style'
         node.textContent = style
@@ -225,18 +667,18 @@ window.__ModuleLoader__.load({
 
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'task-progress: dictionaries')
 
-      // order -1 keeps the bar above the built-in todo card (order 0) and the
-      // goal / queue cards, so it reads as the request's own progress row.
-      ctx.slots.inject(SLOT, () =>
-        ctx.slots.register(
-          { name: SLOT, id: 'request-progress', order: -1, locale: NS },
-          RequestProgress,
-        ),
-      )
+      ctx.slots.inject(SLOT, () => ctx.slots.register(
+        { name: SLOT, id: 'request-progress', order: ORDER, locale: NS },
+        RequestProgress,
+      ))
     }
 
     // The loader only reads `inject` and `apply`; the extras exist so the
     // contract test can pin the estimation math without a browser.
-    return { inject, apply, __test: { estimate, learn, etaOf, etas } }
+    return {
+      inject,
+      apply,
+      __test: { estimate, learn, etaOf, todoProgress, blend, clock, readTurn, saveTurn, clearTurn, etas },
+    }
   },
 })
