@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.1 — 2026-12-07
+
+Merged onto 0.3.0 (rc.1 / narrow-screen / contrast / error state) and replaced the time
+model with the conservative “count every tool timeout” budget.
+
+### Changed
+
+- Every turn budget floors at **15 minutes** — persistent bash 5 min + `jobs.wait` 10 min —
+  so a long tool can no longer freeze the bar near completion.
+- Learned average ×1.5 and a per-Session slow-turn high-water ×1.1 (0.8 decay per turn);
+  budget ceiling 3 hours.
+- Running ceiling 97% → **99%**, percentages round up; `100%` only on a real finish.
+- Stall threshold 2.5× average → **4× conservative budget**; copy is “比预计更久” /
+  “Longer than expected”. Error turns keep their red “出错” state (≤99%).
+- A 30-minute turn reads about 86% and keeps moving; it no longer freezes at 97%.
+- 28 tests, 45 hermetic checks, mutation-tested (94–96 on each regression).
+
 ## 0.3.0 — 2026-12-07
 
 适配回本机实际运行的 DeepSeek Harness 0.2.2-rc.1，并补齐窄屏与可访问性。

@@ -43,10 +43,26 @@ window.__ModuleLoader__.load({
     const FAIL_HOLD_MS = 5_000
     /** Repaint cadence: the bar is an estimate, one step per second is plenty. */
     const TICK_MS = 1_000
-    /** First guess for a session with no measured turns yet. */
-    const ETA_DEFAULT = 45_000
+    /**
+     * Conservative floor for every turn: the full blocking-tool windows.
+     *
+     * Sum of the shipped blocking-tool windows a turn can sit in: persistent
+     * bash 5 minutes + `jobs.wait` 10 minutes = 15 minutes. A turn is never
+     * assumed shorter than all of them maxed out, so a long tool cannot freeze
+     * the bar near "done" while the turn is still alive. This deliberately
+     * over-estimates instead of under-estimating.
+     */
+    const TOOL_TIMEOUT_BUDGET_MS = 900_000
+    const ETA_DEFAULT = TOOL_TIMEOUT_BUDGET_MS
     const ETA_MIN = 6_000
-    const ETA_MAX = 900_000
+    /** A truly long autonomous turn can exceed an hour; the bar must keep room. */
+    const ETA_MAX = 10_800_000
+    /** The measured average is padded: over-run is cheaper than a false finish. */
+    const ETA_AVG_FACTOR = 1.5
+    /** A slow observed turn is padded a little more. */
+    const ETA_SLOW_FACTOR = 1.1
+    /** Per-turn decay of the slow high-water mark, so one outlier is not forever. */
+    const ETA_SLOW_DECAY = 0.8
     /** Persisted per-session averages: enough to keep the first bar honest. */
     const ETA_STORE_KEY = 'dsh-task-progress.eta.v1'
     const ETA_STORE_MAX = 24
@@ -58,10 +74,12 @@ window.__ModuleLoader__.load({
     const ETA_GLOBAL_KEY = '*'
     /** In-memory bound; a long-lived page must not accumulate sessions forever. */
     const ETA_MEMORY_MAX = 64
-    /** Curve sharpness: ~53% at the expected half-way point, ~77% at the ETA. */
-    const CURVE_K = 1.6
-    /** A determinate bar that overruns its ETA this hard is stalling. */
-    const STALL_FACTOR = 2.5
+    /** Running turns approach this ceiling and never claim completion. */
+    const RUNNING_CAP = 99
+    /** Curve sharpness: ~39% at half the budget, ~63% at the budget, ~86% at two. */
+    const CURVE_K = 1.0
+    /** Only a turn that overruns its conservative budget this hard is stalling. */
+    const STALL_FACTOR = 4
     /**
      * The running turn's start is parked in `sessionStorage` so a page reload
      * mid-turn resumes the clock instead of restarting it at 1%. The record
@@ -81,7 +99,7 @@ window.__ModuleLoader__.load({
       'progress.done': '完成',
       'progress.preparing': '准备中',
       'progress.finishing': '收尾中',
-      'progress.stalled': '仍在处理',
+      'progress.stalled': '比预计更久',
       'progress.failed': '出错',
       'progress.title': '本次请求',
       'progress.eta': '预计',
@@ -93,7 +111,7 @@ window.__ModuleLoader__.load({
       'progress.done': 'Done',
       'progress.preparing': 'Starting',
       'progress.finishing': 'Finishing',
-      'progress.stalled': 'Still working',
+      'progress.stalled': 'Longer than expected',
       'progress.failed': 'Failed',
       'progress.title': 'This request',
       'progress.eta': 'eta',
@@ -354,8 +372,12 @@ window.__ModuleLoader__.load({
         const parsed = JSON.parse(raw)
         if (parsed === null || typeof parsed !== 'object') return
         for (const [key, value] of Object.entries(parsed)) {
-          if (typeof value !== 'number' || !Number.isFinite(value)) continue
-          etas.set(key, clampEta(value))
+          // v1 stored a bare number; v2 stores { avg, slow }. Read both.
+          const record = typeof value === 'number' ? { avg: value, slow: value } : value
+          const avg = Number.isFinite(record?.avg) ? clampEta(record.avg) : NaN
+          if (!Number.isFinite(avg)) continue
+          const slow = Number.isFinite(record?.slow) ? clampEta(record.slow) : avg
+          etas.set(key, { avg, slow })
         }
       } catch {
         // A corrupt entry is not worth a console error: the next turn re-learns.
@@ -387,7 +409,7 @@ window.__ModuleLoader__.load({
      * a session that is learned again moves to the tail and survives pruning.
      *
      * @param sessionId - session key.
-     * @param value - clamped average in ms.
+     * @param value - `{ avg, slow }` in ms.
      */
     function remember(sessionId, value) {
       etas.delete(sessionId)
@@ -406,13 +428,17 @@ window.__ModuleLoader__.load({
       loadStore()
       const previous = etas.get(sessionId)
       // 0.5/0.5: a long stall must move the average within one or two turns.
-      const next = previous === undefined ? durationMs : previous * 0.5 + durationMs * 0.5
-      remember(sessionId, clampEta(next))
+      const avg = previous === undefined ? durationMs : previous.avg * 0.5 + durationMs * 0.5
+      // High-water mark with a slow decay: one long tool-heavy turn raises the
+      // budget for a while, but a run of normal turns lets it settle back.
+      const slow = Math.max(durationMs, (previous?.slow ?? 0) * ETA_SLOW_DECAY)
+      remember(sessionId, { avg: clampEta(avg), slow: clampEta(slow) })
       // The global fold is slower (0.7/0.3): it seeds fresh Sessions with the
       // user's own pace without letting one unusual turn redefine it.
       const global = etas.get(ETA_GLOBAL_KEY)
-      const nextGlobal = global === undefined ? durationMs : global * 0.7 + durationMs * 0.3
-      remember(ETA_GLOBAL_KEY, clampEta(nextGlobal))
+      const nextGlobal = global === undefined ? durationMs : global.avg * 0.7 + durationMs * 0.3
+      const globalSlow = Math.max(durationMs, (global?.slow ?? 0) * ETA_SLOW_DECAY)
+      remember(ETA_GLOBAL_KEY, { avg: clampEta(nextGlobal), slow: clampEta(globalSlow) })
       saveStore()
     }
 
@@ -423,14 +449,25 @@ window.__ModuleLoader__.load({
      */
     function etaOf(sessionId) {
       loadStore()
-      return etas.get(sessionId) ?? etas.get(ETA_GLOBAL_KEY) ?? ETA_DEFAULT
+      const record = etas.get(sessionId) ?? etas.get(ETA_GLOBAL_KEY)
+      if (record === undefined) return ETA_DEFAULT
+      // Conservative in both directions: the average is padded, the slow
+      // high-water is padded, and no turn is assumed faster than one full
+      // blocking-tool window. Over-estimating the budget is the safe failure.
+      const budget = Math.max(
+        record.avg * ETA_AVG_FACTOR,
+        (record.slow ?? record.avg) * ETA_SLOW_FACTOR,
+        TOOL_TIMEOUT_BUDGET_MS,
+      )
+      return Number.isFinite(budget) ? Math.round(clampEta(budget)) : ETA_DEFAULT
     }
 
     /**
      * Estimated completion of a running turn from elapsed time alone.
      *
-     * A pure exponential approach: ~53% at half the expected duration, ~77% at
-     * the full ETA, ~93% at twice it. Strictly increasing, never reaching 100 —
+     * A pure exponential approach: ~39% at half the budget, ~63% at the full
+     * budget, ~86% at twice it, ~95% at three times. Strictly increasing, never
+     * reaching 100 —
      * "done" belongs to the real turn end, not to arithmetic.
      *
      * @param elapsedMs - time since the turn started.
@@ -439,8 +476,9 @@ window.__ModuleLoader__.load({
     function estimate(elapsedMs, etaMs) {
       const eta = Math.max(1000, Number.isFinite(etaMs) ? etaMs : ETA_DEFAULT)
       const ratio = Math.max(0, Number.isFinite(elapsedMs) ? elapsedMs : 0) / eta
-      const percent = 97 * (1 - Math.exp(-CURVE_K * ratio))
-      return Math.min(97, Math.max(1, Math.round(percent)))
+      const percent = RUNNING_CAP * (1 - Math.exp(-CURVE_K * ratio))
+      // Ceil, not round: the estimate is allowed to over-count progress.
+      return Math.min(RUNNING_CAP, Math.max(1, Math.ceil(percent)))
     }
 
     /**
@@ -484,9 +522,9 @@ window.__ModuleLoader__.load({
      */
     function blend(timePercent, state) {
       const time = Number.isFinite(timePercent) ? timePercent : 0
-      if (state === null) return Math.min(97, Math.max(1, Math.round(time)))
+      if (state === null) return Math.min(RUNNING_CAP, Math.max(1, Math.ceil(time)))
       const list = Number.isFinite(state?.percent) ? state.percent : 0
-      return Math.min(97, Math.max(1, Math.round(list * 0.75 + time * 0.25)))
+      return Math.min(RUNNING_CAP, Math.max(1, Math.ceil(list * 0.75 + time * 0.25)))
     }
 
     /**
@@ -654,7 +692,7 @@ window.__ModuleLoader__.load({
             if (trackedTurn !== undefined) trackedTurn.high = percent
             const phase = state === null && elapsed > eta * STALL_FACTOR
               ? 'stalled'
-              : percent >= 97 ? 'finishing' : 'running'
+              : percent >= RUNNING_CAP ? 'finishing' : 'running'
             const done = state === null ? null : state.done
             const total = state === null ? null : state.total
             setView((previous) => (
@@ -743,7 +781,7 @@ window.__ModuleLoader__.load({
           // Never report 100% for a turn that ended in an error: the number
           // says "this is as far as it got" and the red state asks to look.
           setView((previous) => ({
-            percent: Math.min(97, previous.session === sessionId ? Math.max(1, previous.percent) : 1),
+            percent: Math.min(RUNNING_CAP, previous.session === sessionId ? Math.max(1, previous.percent) : 1),
             phase: 'failed',
             done: null,
             total: null,
@@ -774,7 +812,7 @@ window.__ModuleLoader__.load({
       }
       if (!running && view.phase === 'failed' && view.session === sessionId) {
         return bar({
-          percent: Math.min(97, Math.max(1, view.percent)),
+          percent: Math.min(RUNNING_CAP, Math.max(1, view.percent)),
           label: tFn('progress.failed'),
           title: tFn('progress.failed'),
           state: 'failed',

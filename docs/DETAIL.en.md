@@ -19,10 +19,11 @@ measurement.
 - **With a todo list** (maintained by the model through `todo_write`): completed items count
   one, the in-progress item counts half, blended 75/25 with the time estimate. The row also
   shows a `3/7` count.
-- **Without a todo list**: elapsed time against the Session's average turn duration on an
-  exponential curve. The average is learned after each turn and kept in browser storage; the
-  first turn assumes 45 seconds.
-- A running turn is capped at 97%; `100%` is reserved for a real finish.
+- **Without a todo list**: elapsed time against a conservative per-Session budget on an
+  exponential curve. The budget is never below 15 minutes — the full timeouts of the longest
+  blocking tools (persistent bash 5 min + `jobs.wait` 10 min) — plus a learned slow-turn
+  high-water. It deliberately over-estimates rather than under-estimates.
+- A running turn is capped at 99% and rounds up; `100%` is reserved for a real finish.
 
 ## Edges
 
