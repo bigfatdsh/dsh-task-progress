@@ -30,6 +30,8 @@ window.__ModuleLoader__.load({
 
     /** Dictionary namespace; also the `locale` field of the slot registration. */
     const NS = 'task-progress'
+    /** Reported on the row (`data-dsh-rp`) so a live page can be identified. */
+    const VERSION = '0.4.0'
     /**
      * Slot that stacks full-width rows above the composer card, shared with the
      * built-in Todo card (`order: 0`) and the queue dock (`order: 20`). Running
@@ -43,26 +45,10 @@ window.__ModuleLoader__.load({
     const FAIL_HOLD_MS = 5_000
     /** Repaint cadence: the bar is an estimate, one step per second is plenty. */
     const TICK_MS = 1_000
-    /**
-     * Conservative floor for every turn: the full blocking-tool windows.
-     *
-     * Sum of the shipped blocking-tool windows a turn can sit in: persistent
-     * bash 5 minutes + `jobs.wait` 10 minutes = 15 minutes. A turn is never
-     * assumed shorter than all of them maxed out, so a long tool cannot freeze
-     * the bar near "done" while the turn is still alive. This deliberately
-     * over-estimates instead of under-estimating.
-     */
-    const TOOL_TIMEOUT_BUDGET_MS = 900_000
-    const ETA_DEFAULT = TOOL_TIMEOUT_BUDGET_MS
+    /** First guess for a session with no measured turns yet. */
+    const ETA_DEFAULT = 45_000
     const ETA_MIN = 6_000
-    /** A truly long autonomous turn can exceed an hour; the bar must keep room. */
-    const ETA_MAX = 10_800_000
-    /** The measured average is padded: over-run is cheaper than a false finish. */
-    const ETA_AVG_FACTOR = 1.5
-    /** A slow observed turn is padded a little more. */
-    const ETA_SLOW_FACTOR = 1.1
-    /** Per-turn decay of the slow high-water mark, so one outlier is not forever. */
-    const ETA_SLOW_DECAY = 0.8
+    const ETA_MAX = 900_000
     /** Persisted per-session averages: enough to keep the first bar honest. */
     const ETA_STORE_KEY = 'dsh-task-progress.eta.v1'
     const ETA_STORE_MAX = 24
@@ -74,12 +60,10 @@ window.__ModuleLoader__.load({
     const ETA_GLOBAL_KEY = '*'
     /** In-memory bound; a long-lived page must not accumulate sessions forever. */
     const ETA_MEMORY_MAX = 64
-    /** Running turns approach this ceiling and never claim completion. */
-    const RUNNING_CAP = 99
-    /** Curve sharpness: ~39% at half the budget, ~63% at the budget, ~86% at two. */
-    const CURVE_K = 1.0
-    /** Only a turn that overruns its conservative budget this hard is stalling. */
-    const STALL_FACTOR = 4
+    /** Curve sharpness: ~53% at the expected half-way point, ~77% at the ETA. */
+    const CURVE_K = 1.6
+    /** A determinate bar that overruns its ETA this hard is stalling. */
+    const STALL_FACTOR = 2.5
     /**
      * The running turn's start is parked in `sessionStorage` so a page reload
      * mid-turn resumes the clock instead of restarting it at 1%. The record
@@ -99,8 +83,9 @@ window.__ModuleLoader__.load({
       'progress.done': '完成',
       'progress.preparing': '准备中',
       'progress.finishing': '收尾中',
-      'progress.stalled': '比预计更久',
+      'progress.stalled': '仍在处理',
       'progress.failed': '出错',
+      'progress.blocked': '等待你确认',
       'progress.title': '本次请求',
       'progress.eta': '预计',
       'progress.aria': '请求进度',
@@ -111,8 +96,9 @@ window.__ModuleLoader__.load({
       'progress.done': 'Done',
       'progress.preparing': 'Starting',
       'progress.finishing': 'Finishing',
-      'progress.stalled': 'Longer than expected',
+      'progress.stalled': 'Still working',
       'progress.failed': 'Failed',
+      'progress.blocked': 'Waiting for you',
       'progress.title': 'This request',
       'progress.eta': 'eta',
       'progress.aria': 'Request progress',
@@ -256,6 +242,12 @@ window.__ModuleLoader__.load({
     let hasLooked = false
     /** Turns already folded into the average, so neither observer learns twice. */
     const learnedTurns = new Set()
+    /**
+     * Turns that spent time waiting for a human (approval, plan, question).
+     * Their wall clock includes the person's thinking time, so it is not a
+     * sample of how long the agent takes.
+     */
+    const blockedTurns = new Set()
     /** One 30s park-refresh timer, alive only while a tracked turn runs. */
     let heartbeat = 0
 
@@ -293,6 +285,20 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Mark a turn whose wall clock includes time spent waiting on the user.
+     *
+     * @param sessionId - session the turn belongs to.
+     * @param startedAt - wall-clock start of that turn (0 before it is known).
+     */
+    function noteBlockedTurn(sessionId, startedAt) {
+      if (sessionId === undefined || startedAt === 0) return
+      const key = `${String(sessionId)}|${startedAt}`
+      if (blockedTurns.has(key)) return
+      blockedTurns.add(key)
+      while (blockedTurns.size > 64) blockedTurns.delete(blockedTurns.values().next().value)
+    }
+
+    /**
      * Teach the average exactly once per turn.
      *
      * @param sessionId - session the turn belonged to.
@@ -300,6 +306,7 @@ window.__ModuleLoader__.load({
      */
     function learnTurn(sessionId, startedAt) {
       const key = `${String(sessionId)}|${startedAt}`
+      if (blockedTurns.delete(key)) return
       if (learnedTurns.has(key)) return
       learnedTurns.add(key)
       while (learnedTurns.size > 64) learnedTurns.delete(learnedTurns.values().next().value)
@@ -372,12 +379,8 @@ window.__ModuleLoader__.load({
         const parsed = JSON.parse(raw)
         if (parsed === null || typeof parsed !== 'object') return
         for (const [key, value] of Object.entries(parsed)) {
-          // v1 stored a bare number; v2 stores { avg, slow }. Read both.
-          const record = typeof value === 'number' ? { avg: value, slow: value } : value
-          const avg = Number.isFinite(record?.avg) ? clampEta(record.avg) : NaN
-          if (!Number.isFinite(avg)) continue
-          const slow = Number.isFinite(record?.slow) ? clampEta(record.slow) : avg
-          etas.set(key, { avg, slow })
+          if (typeof value !== 'number' || !Number.isFinite(value)) continue
+          etas.set(key, clampEta(value))
         }
       } catch {
         // A corrupt entry is not worth a console error: the next turn re-learns.
@@ -409,7 +412,7 @@ window.__ModuleLoader__.load({
      * a session that is learned again moves to the tail and survives pruning.
      *
      * @param sessionId - session key.
-     * @param value - `{ avg, slow }` in ms.
+     * @param value - clamped average in ms.
      */
     function remember(sessionId, value) {
       etas.delete(sessionId)
@@ -428,17 +431,13 @@ window.__ModuleLoader__.load({
       loadStore()
       const previous = etas.get(sessionId)
       // 0.5/0.5: a long stall must move the average within one or two turns.
-      const avg = previous === undefined ? durationMs : previous.avg * 0.5 + durationMs * 0.5
-      // High-water mark with a slow decay: one long tool-heavy turn raises the
-      // budget for a while, but a run of normal turns lets it settle back.
-      const slow = Math.max(durationMs, (previous?.slow ?? 0) * ETA_SLOW_DECAY)
-      remember(sessionId, { avg: clampEta(avg), slow: clampEta(slow) })
+      const next = previous === undefined ? durationMs : previous * 0.5 + durationMs * 0.5
+      remember(sessionId, clampEta(next))
       // The global fold is slower (0.7/0.3): it seeds fresh Sessions with the
       // user's own pace without letting one unusual turn redefine it.
       const global = etas.get(ETA_GLOBAL_KEY)
-      const nextGlobal = global === undefined ? durationMs : global.avg * 0.7 + durationMs * 0.3
-      const globalSlow = Math.max(durationMs, (global?.slow ?? 0) * ETA_SLOW_DECAY)
-      remember(ETA_GLOBAL_KEY, { avg: clampEta(nextGlobal), slow: clampEta(globalSlow) })
+      const nextGlobal = global === undefined ? durationMs : global * 0.7 + durationMs * 0.3
+      remember(ETA_GLOBAL_KEY, clampEta(nextGlobal))
       saveStore()
     }
 
@@ -449,25 +448,14 @@ window.__ModuleLoader__.load({
      */
     function etaOf(sessionId) {
       loadStore()
-      const record = etas.get(sessionId) ?? etas.get(ETA_GLOBAL_KEY)
-      if (record === undefined) return ETA_DEFAULT
-      // Conservative in both directions: the average is padded, the slow
-      // high-water is padded, and no turn is assumed faster than one full
-      // blocking-tool window. Over-estimating the budget is the safe failure.
-      const budget = Math.max(
-        record.avg * ETA_AVG_FACTOR,
-        (record.slow ?? record.avg) * ETA_SLOW_FACTOR,
-        TOOL_TIMEOUT_BUDGET_MS,
-      )
-      return Number.isFinite(budget) ? Math.round(clampEta(budget)) : ETA_DEFAULT
+      return etas.get(sessionId) ?? etas.get(ETA_GLOBAL_KEY) ?? ETA_DEFAULT
     }
 
     /**
      * Estimated completion of a running turn from elapsed time alone.
      *
-     * A pure exponential approach: ~39% at half the budget, ~63% at the full
-     * budget, ~86% at twice it, ~95% at three times. Strictly increasing, never
-     * reaching 100 —
+     * A pure exponential approach: ~53% at half the expected duration, ~77% at
+     * the full ETA, ~93% at twice it. Strictly increasing, never reaching 100 —
      * "done" belongs to the real turn end, not to arithmetic.
      *
      * @param elapsedMs - time since the turn started.
@@ -476,9 +464,8 @@ window.__ModuleLoader__.load({
     function estimate(elapsedMs, etaMs) {
       const eta = Math.max(1000, Number.isFinite(etaMs) ? etaMs : ETA_DEFAULT)
       const ratio = Math.max(0, Number.isFinite(elapsedMs) ? elapsedMs : 0) / eta
-      const percent = RUNNING_CAP * (1 - Math.exp(-CURVE_K * ratio))
-      // Ceil, not round: the estimate is allowed to over-count progress.
-      return Math.min(RUNNING_CAP, Math.max(1, Math.ceil(percent)))
+      const percent = 97 * (1 - Math.exp(-CURVE_K * ratio))
+      return Math.min(97, Math.max(1, Math.round(percent)))
     }
 
     /**
@@ -522,9 +509,9 @@ window.__ModuleLoader__.load({
      */
     function blend(timePercent, state) {
       const time = Number.isFinite(timePercent) ? timePercent : 0
-      if (state === null) return Math.min(RUNNING_CAP, Math.max(1, Math.ceil(time)))
+      if (state === null) return Math.min(97, Math.max(1, Math.round(time)))
       const list = Number.isFinite(state?.percent) ? state.percent : 0
-      return Math.min(RUNNING_CAP, Math.max(1, Math.ceil(list * 0.75 + time * 0.25)))
+      return Math.min(97, Math.max(1, Math.round(list * 0.75 + time * 0.25)))
     }
 
     /**
@@ -572,6 +559,7 @@ window.__ModuleLoader__.load({
         'div',
         {
           className: `dsh-rp is-${state}`,
+          'data-dsh-rp': VERSION,
           role: 'progressbar',
           'aria-label': ariaLabel ?? label,
           'aria-live': live ? 'polite' : undefined,
@@ -610,15 +598,24 @@ window.__ModuleLoader__.load({
      * @param props - session-scoped slot props: `{ useSession, useProjection,
      *   sessionId, t }`. Every one of them is optional in a degraded host.
      */
-    function RequestProgress({ useSession, useProjection, useSessions, sessionId, t }) {
+    function RequestProgress({ useSession, useProjection, useSessions, useSessionStatus, sessionId, t }) {
       // Hooks must run unconditionally: a host without a prop gets an inert one.
       const readSession = typeof useSession === 'function' ? useSession : inert
       const readProjection = typeof useProjection === 'function' ? useProjection : noopProjection
       const readSessions = typeof useSessions === 'function' ? useSessions : inert
+      const readStatus = typeof useSessionStatus === 'function' ? useSessionStatus : inert
 
       const running = readSession((snapshot) => snapshot.running === true) === true
       const waiting = readSession((snapshot) => snapshot.awaitingFirstTurn === true) === true
       const failed = readSession((snapshot) => snapshot.lastAgentError !== undefined && snapshot.lastAgentError !== null) === true
+      const pending = readStatus((snapshot) => (
+        sessionId === undefined || typeof snapshot?.get !== 'function'
+          ? undefined
+          : snapshot.get(sessionId)?.pendingInteraction
+      ))
+      // An approval/question/plan interaction: the agent is blocked on the
+      // person, so the clock must not pretend the request is still advancing.
+      const blocked = pending !== undefined && pending !== null
       const todos = readProjection('todos') ?? null
       // Every Session's summary, not just this one: a turn that starts while you
       // are looking at another Session still gets its clock.
@@ -635,12 +632,31 @@ window.__ModuleLoader__.load({
       const todosRef = useRef(todos)
       const startPrintRef = useRef('')
       const etaRef = useRef(ETA_DEFAULT)
+      // Time spent waiting on the person: subtracted from the displayed clock
+      // and recorded so the turn never becomes a duration sample.
+      const blockedAtRef = useRef(0)
+      const blockedMsRef = useRef(0)
+      const blockedRef = useRef(blocked)
+      blockedRef.current = blocked
       todosRef.current = todos
 
       // Keep the tracker fed before the clock reads it.
       useEffect(() => {
         observeSessions(sessionsById)
       }, [sessionsById])
+
+      // A turn that ever waited on the person is excluded from the average.
+      // The same effect freezes the displayed clock the moment the block
+      // starts, instead of waiting for the next one-second tick.
+      useEffect(() => {
+        if (blocked) {
+          noteBlockedTurn(sessionId, startRef.current)
+          if (blockedAtRef.current === 0) blockedAtRef.current = Date.now()
+        } else if (blockedAtRef.current !== 0) {
+          blockedMsRef.current += Date.now() - blockedAtRef.current
+          blockedAtRef.current = 0
+        }
+      }, [blocked, sessionId])
 
       useEffect(() => {
         const wasRunning = prevRunningRef.current
@@ -663,6 +679,9 @@ window.__ModuleLoader__.load({
             // A transition this row watched on the same Session (idle →
             // running) is exact even when the tracker had to guess.
             exactRef.current = turn.exact || (!switched && wasRunning === false)
+            blockedAtRef.current = 0
+            blockedMsRef.current = 0
+            if (blockedRef.current) noteBlockedTurn(sessionId, startRef.current)
           }
           let lastBeat = Date.now()
           const runningTurn = runningSince.get(String(sessionId))
@@ -679,7 +698,15 @@ window.__ModuleLoader__.load({
               lastBeat = now
               saveTurn(sessionId, startRef.current, exactRef.current)
             }
-            const elapsed = now - startRef.current
+            if (blockedRef.current) {
+              if (blockedAtRef.current === 0) blockedAtRef.current = now
+            } else if (blockedAtRef.current !== 0) {
+              blockedMsRef.current += now - blockedAtRef.current
+              blockedAtRef.current = 0
+            }
+            const waited = blockedMsRef.current
+              + (blockedAtRef.current === 0 ? 0 : now - blockedAtRef.current)
+            const elapsed = Math.max(0, now - startRef.current - waited)
             const eta = etaRef.current
             const list = todosRef.current
             const raw = todoProgress(list)
@@ -692,7 +719,7 @@ window.__ModuleLoader__.load({
             if (trackedTurn !== undefined) trackedTurn.high = percent
             const phase = state === null && elapsed > eta * STALL_FACTOR
               ? 'stalled'
-              : percent >= RUNNING_CAP ? 'finishing' : 'running'
+              : percent >= 97 ? 'finishing' : 'running'
             const done = state === null ? null : state.done
             const total = state === null ? null : state.total
             setView((previous) => (
@@ -781,7 +808,7 @@ window.__ModuleLoader__.load({
           // Never report 100% for a turn that ended in an error: the number
           // says "this is as far as it got" and the red state asks to look.
           setView((previous) => ({
-            percent: Math.min(RUNNING_CAP, previous.session === sessionId ? Math.max(1, previous.percent) : 1),
+            percent: Math.min(97, previous.session === sessionId ? Math.max(1, previous.percent) : 1),
             phase: 'failed',
             done: null,
             total: null,
@@ -812,7 +839,7 @@ window.__ModuleLoader__.load({
       }
       if (!running && view.phase === 'failed' && view.session === sessionId) {
         return bar({
-          percent: Math.min(RUNNING_CAP, Math.max(1, view.percent)),
+          percent: Math.min(97, Math.max(1, view.percent)),
           label: tFn('progress.failed'),
           title: tFn('progress.failed'),
           state: 'failed',
@@ -821,6 +848,20 @@ window.__ModuleLoader__.load({
         })
       }
       if (!running) return null
+      if (blocked) {
+        const reason = typeof pending.displayReason === 'string' && pending.displayReason !== ''
+          ? pending.displayReason
+          : (typeof pending.reason === 'string' ? pending.reason : '')
+        return bar({
+          percent: Math.min(97, Math.max(1, view.session === sessionId ? view.percent : 1)),
+          label: tFn('progress.blocked'),
+          meta: reason,
+          title: reason === '' ? tFn('progress.blocked') : `${tFn('progress.blocked')} · ${reason}`,
+          state: 'blocked',
+          ariaLabel: tFn('progress.aria'),
+          live: true,
+        })
+      }
       // The first frame of a turn, and the first frame after a Session switch,
       // have no number yet. Show the honest indeterminate state instead of a
       // stale percentage from the previous turn.
@@ -924,6 +965,7 @@ window.__ModuleLoader__.load({
 .dsh-rp.is-done .dsh-rp-fill { background: var(--dsw-alias-state-success-primary); }
 .dsh-rp.is-failed .dsh-rp-fill { background: var(--dsw-alias-state-error-primary); }
 .dsh-rp.is-stalled .dsh-rp-fill { background: var(--dsw-alias-state-warn-primary); }
+.dsh-rp.is-blocked .dsh-rp-fill { background: var(--dsw-alias-state-warn-primary); }
 .dsh-rp.is-waiting .dsh-rp-fill {
   width: 45%;
   transform: none;
@@ -975,7 +1017,8 @@ window.__ModuleLoader__.load({
   .dsh-rp-fill,
   .dsh-rp.is-done .dsh-rp-fill,
   .dsh-rp.is-failed .dsh-rp-fill,
-  .dsh-rp.is-stalled .dsh-rp-fill { background: Highlight; }
+  .dsh-rp.is-stalled .dsh-rp-fill,
+  .dsh-rp.is-blocked .dsh-rp-fill { background: Highlight; }
   .dsh-rp-pct, .dsh-rp-meta { color: CanvasText; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1067,11 +1110,14 @@ window.__ModuleLoader__.load({
         observeSessions,
         startOf,
         learnTurn,
+        noteBlockedTurn,
         printTodos,
         fallbackT,
         stopHeartbeat,
         runningSince,
+        blockedTurns,
         etas,
+        VERSION,
       },
     }
   },

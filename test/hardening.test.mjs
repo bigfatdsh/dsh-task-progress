@@ -116,8 +116,7 @@ test('a guessed start is never taught to the average, a watched start is', () =>
     props2.useSession = session({ running: false })
     view2.settle()
     assert.equal(view2.module.__test.etas.size, 2, 'the session and the cross-session pace are learned')
-    assert.equal(view2.module.__test.etaOf('fresh'), 900_000, 'the tool budget still floors a fresh Session')
-    assert.equal(view2.module.__test.etas.get('*').avg, 6_000, 'the cross-session pace is still learned')
+    assert.equal(view2.module.__test.etaOf('fresh'), 6_000, 'a new Session starts from the measured pace')
   })
 })
 
@@ -148,6 +147,39 @@ test('a failed turn says 出错 and never 完成', () => {
     assert.equal(node.props['aria-live'], 'polite')
     assert.equal(node.props['aria-valuenow'] < 100, true, 'a failure is never reported as complete')
     assert.equal(pending.length, 1, 'the failed hold is the only pending timer')
+  })
+})
+
+test('waiting on the person freezes the clock and is not learned', () => {
+  withClock(10_000_000, (now, setNow) => {
+    let pending = null
+    const status = (selector) => selector({ get: () => ({ pendingInteraction: pending }) })
+    const props = runningProps({ running: false }, { useSessionStatus: status })
+    const view = mount(props)
+    view.settle()
+    props.useSession = session({ running: true })
+    view.settle()
+    setNow(now() + 3_000)
+    view.fireTimers()
+    const before = view.settle().props['aria-valuenow']
+
+    // An approval arrives: the agent is now blocked on the person.
+    pending = { kind: 'approval', reason: 'run this command?' }
+    view.settle()
+    setNow(now() + 40_000)
+    view.fireTimers()
+    const blocked = view.settle()
+    assert.match(labelOf(blocked), /^等待你确认/)
+    assert.equal(blocked.props.className.includes('is-blocked'), true)
+    assert.equal(blocked.props['aria-valuenow'], before, '40s of human time do not advance the estimate')
+    assert.match(blocked.props.title, /run this command\?/, 'the reason is available on hover')
+
+    // The person answers; the turn finishes. It must not become a sample.
+    pending = null
+    view.settle()
+    props.useSession = session({ running: false })
+    view.settle()
+    assert.equal(view.module.__test.etas.size, 0, 'a blocked turn is not a duration sample')
   })
 })
 
@@ -220,7 +252,7 @@ test('the high-water mark survives a Session round trip within one turn', () => 
     const props = runningProps({ running: true })
     const view = mount(props)
     const first = percentOf(view.settle())
-    setNow(now() + 120_000)
+    setNow(now() + 5_000)
     view.fireTimers()
     const second = percentOf(view.settle())
     assert.ok(second > first, 'time moves the number forward')
@@ -260,31 +292,4 @@ test('an absent sessionId never writes an "undefined" session', () => {
   } finally {
     delete globalThis.sessionStorage
   }
-})
-
-test('a long turn keeps moving instead of freezing at 97%', () => {
-  withClock(4_000_000, (now, setNow) => {
-    const view = mount(runningProps({ running: true }))
-    view.settle()
-    // Two full 15 minute tool windows: still a normal, unfinished turn.
-    setNow(now() + 30 * 60_000)
-    view.fireTimers()
-    const node = view.settle()
-    const value = Number(node.props['aria-valuenow'])
-    assert.ok(value > 80 && value < 99, `two budget windows read ${value}%`)
-    assert.notEqual(value, 97, 'the old hard 97 cap is gone')
-    assert.equal(String(node.props.className).includes('stalled'), false, 'not labelled stalled yet')
-
-    // Three windows is still not an overrun.
-    setNow(now() + 15 * 60_000)
-    view.fireTimers()
-    const later = view.settle()
-    assert.equal(String(later.props.className).includes('stalled'), false, 'three windows is not stalled')
-
-    // Four windows is the real overrun threshold.
-    setNow(now() + 16 * 60_000)
-    view.fireTimers()
-    const late = view.settle()
-    assert.equal(String(late.props.className).includes('stalled'), true, 'a four-window turn is stalled')
-  })
 })
