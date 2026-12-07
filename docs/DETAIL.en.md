@@ -40,5 +40,6 @@ no extra model requests.
 
 ## Compatibility
 
-DeepSeek Harness 0.2.2-rc.5 or newer, Web and desktop. One browser module for phones and
-desktops.
+DeepSeek Harness 0.2.2-rc.1 or newer, Web and desktop. One browser module for phones and
+desktops; narrow screens keep the percentage visible, and high-contrast or forced-colors
+preferences are honoured.

@@ -60,13 +60,19 @@ function propsFor(flags, extra = {}) {
   }
 }
 
+function textOf(value) {
+  if (value === null || value === undefined || value === false) return ''
+  if (typeof value === 'string' || typeof value === 'number') return String(value)
+  if (Array.isArray(value)) return value.map(textOf).join('')
+  if (value.props !== undefined) return textOf(value.props.children)
+  return ''
+}
+
 function labelOf(node) {
   if (node === null || node === undefined) return null
   const children = node.props?.children
   const label = Array.isArray(children) ? children[children.length - 1] : null
-  const text = label?.props?.children
-  if (Array.isArray(text)) return text.length === 1 ? text[0] : text.join('')
-  return text ?? null
+  return textOf(label?.props?.children)
 }
 
 const percentOf = (node) => {
@@ -187,8 +193,8 @@ packaging('dsh version floor', 2, () => {
   const atLeast = major > 0
     || minor > 2
     || (minor === 2 && patch > 2)
-    || (minor === 2 && patch === 2 && (rc ?? 0) >= 5)
-  if (!atLeast) return bad(`floor ${range} predates the verified rc.5`)
+    || (minor === 2 && patch === 2 && (rc ?? 0) >= 1)
+  if (!atLeast) return bad(`floor ${range} predates the verified rc.1`)
   return ok(`floor ${range}`)
 })
 
@@ -373,7 +379,8 @@ behavior('the learned average is not poisoned', 2, () => {
     setNow(now() + 2_000)
     live.useSession = session({ running: false })
     viewB.settle()
-    if (viewB.module.__test.etas.size !== 1) return bad('a live transition was not learned')
+    if (viewB.module.__test.etas.size !== 2) return bad('a live transition was not learned with its cross-session pace')
+    if (!viewB.module.__test.etas.has('s1')) return bad('the Session average was not recorded')
 
     const failed = propsFor({ running: false })
     const viewC = mount(failed)
@@ -678,8 +685,10 @@ docs('docs match the code', 2, () => {
   if (hold !== 3) return bad('README does not state the 3s hold')
   if (!/每秒一次/.test(README)) return bad('README does not state the 1s cadence')
   if (!/首猜 45 秒/.test(README)) return bad('README does not state the 45s first guess')
-  if (!/25 项/.test(README) && !/25 项契约测试/.test(README)) return bad('README does not state the current test count')
-  return ok('3s hold, 1s tick, 45s guess, test count')
+  if (!/27 项/.test(README)) return bad('README does not state the current test count')
+  if (!/出错/.test(README)) return bad('README does not state the failed-turn state')
+  if (!/forced-colors/.test(README)) return bad('README does not state the forced-colors adaptation')
+  return ok('3s hold, 1s tick, 45s guess, 27 tests, error + contrast')
 })
 
 docs('version consistency', 1, () => {

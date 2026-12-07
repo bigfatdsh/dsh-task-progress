@@ -39,6 +39,8 @@ window.__ModuleLoader__.load({
     const ORDER = -1
     /** How long the finished state stays on screen after a turn ends. */
     const HOLD_MS = 3_000
+    /** An agent error needs longer on screen than a success: it asks to act. */
+    const FAIL_HOLD_MS = 5_000
     /** Repaint cadence: the bar is an estimate, one step per second is plenty. */
     const TICK_MS = 1_000
     /** First guess for a session with no measured turns yet. */
@@ -48,6 +50,12 @@ window.__ModuleLoader__.load({
     /** Persisted per-session averages: enough to keep the first bar honest. */
     const ETA_STORE_KEY = 'dsh-task-progress.eta.v1'
     const ETA_STORE_MAX = 24
+    /**
+     * Cross-session fallback key. A Session created in this browser has no
+     * history, but the person using it does: starting from their own measured
+     * pace beats a hard-coded 45 seconds.
+     */
+    const ETA_GLOBAL_KEY = '*'
     /** In-memory bound; a long-lived page must not accumulate sessions forever. */
     const ETA_MEMORY_MAX = 64
     /** Curve sharpness: ~53% at the expected half-way point, ~77% at the ETA. */
@@ -74,6 +82,7 @@ window.__ModuleLoader__.load({
       'progress.preparing': '准备中',
       'progress.finishing': '收尾中',
       'progress.stalled': '仍在处理',
+      'progress.failed': '出错',
       'progress.title': '本次请求',
       'progress.eta': '预计',
       'progress.aria': '请求进度',
@@ -85,6 +94,7 @@ window.__ModuleLoader__.load({
       'progress.preparing': 'Starting',
       'progress.finishing': 'Finishing',
       'progress.stalled': 'Still working',
+      'progress.failed': 'Failed',
       'progress.title': 'This request',
       'progress.eta': 'eta',
       'progress.aria': 'Request progress',
@@ -398,6 +408,11 @@ window.__ModuleLoader__.load({
       // 0.5/0.5: a long stall must move the average within one or two turns.
       const next = previous === undefined ? durationMs : previous * 0.5 + durationMs * 0.5
       remember(sessionId, clampEta(next))
+      // The global fold is slower (0.7/0.3): it seeds fresh Sessions with the
+      // user's own pace without letting one unusual turn redefine it.
+      const global = etas.get(ETA_GLOBAL_KEY)
+      const nextGlobal = global === undefined ? durationMs : global * 0.7 + durationMs * 0.3
+      remember(ETA_GLOBAL_KEY, clampEta(nextGlobal))
       saveStore()
     }
 
@@ -408,7 +423,7 @@ window.__ModuleLoader__.load({
      */
     function etaOf(sessionId) {
       loadStore()
-      return etas.get(sessionId) ?? ETA_DEFAULT
+      return etas.get(sessionId) ?? etas.get(ETA_GLOBAL_KEY) ?? ETA_DEFAULT
     }
 
     /**
@@ -512,8 +527,9 @@ window.__ModuleLoader__.load({
      *
      * @param props - render inputs.
      */
-    function bar({ percent, label, title, state, ariaLabel, live = false }) {
+    function bar({ percent, label, meta, title, state, ariaLabel, live = false }) {
       const indeterminate = percent === null
+      const spoken = meta === undefined || meta === null || meta === '' ? label : `${label} · ${meta}`
       return h(
         'div',
         {
@@ -525,7 +541,7 @@ window.__ModuleLoader__.load({
           'aria-valuemin': 0,
           'aria-valuemax': 100,
           'aria-valuenow': indeterminate ? undefined : percent,
-          'aria-valuetext': label,
+          'aria-valuetext': spoken,
           title,
         },
         h(
@@ -537,7 +553,16 @@ window.__ModuleLoader__.load({
             style: indeterminate ? undefined : { transform: `scaleX(${percent / 100})` },
           }),
         ),
-        h('span', { className: 'dsh-rp-label' }, label),
+        h(
+          'span',
+          { className: 'dsh-rp-label' },
+          // Two spans, not one string: on a narrow composer the count may be
+          // ellipsized, while the percentage must never be clipped.
+          h('span', { className: 'dsh-rp-pct' }, label),
+          spoken === label
+            ? null
+            : h('span', { className: 'dsh-rp-meta' }, ` · ${meta}`),
+        ),
       )
     }
 
@@ -695,12 +720,16 @@ window.__ModuleLoader__.load({
           }
         }
 
-        // Turn ended: learn its duration, flash 100%, then get out of the way.
+        // Turn ended: learn its duration, flash the outcome, get out of the way.
         const startedAt = startRef.current
         if (startedAt === 0) {
-          // A done flash belongs to the Session that produced it. Without this
-          // a Session switch during the 3s hold would leave "完成" on screen.
-          setView((previous) => (previous.phase === 'done' ? { percent: 0, phase: 'idle', done: null, total: null, session: undefined } : previous))
+          // A flash belongs to the Session that produced it. Without this a
+          // Session switch during the hold would leave "完成" on screen.
+          setView((previous) => (
+            previous.phase === 'done' || previous.phase === 'failed'
+              ? { percent: 0, phase: 'idle', done: null, total: null, session: undefined }
+              : previous
+          ))
           return undefined
         }
         startRef.current = 0
@@ -710,6 +739,22 @@ window.__ModuleLoader__.load({
         // long a successful turn takes, so it must not move the average.
         if (exactRef.current && !failed) learnTurn(sessionId, startedAt)
         highRef.current = 0
+        if (failed) {
+          // Never report 100% for a turn that ended in an error: the number
+          // says "this is as far as it got" and the red state asks to look.
+          setView((previous) => ({
+            percent: Math.min(97, previous.session === sessionId ? Math.max(1, previous.percent) : 1),
+            phase: 'failed',
+            done: null,
+            total: null,
+            session: sessionId,
+          }))
+          const failedHold = setTimeout(
+            () => setView({ percent: 0, phase: 'idle', done: null, total: null, session: undefined }),
+            FAIL_HOLD_MS,
+          )
+          return () => clearTimeout(failedHold)
+        }
         setView({ percent: 100, phase: 'done', done: null, total: null, session: sessionId })
         const hold = setTimeout(() => setView({ percent: 0, phase: 'idle', done: null, total: null, session: undefined }), HOLD_MS)
         return () => clearTimeout(hold)
@@ -717,12 +762,22 @@ window.__ModuleLoader__.load({
 
       const tFn = typeof t === 'function' ? t : fallbackT
 
-      if (view.phase === 'done' && view.session === sessionId) {
+      if (!running && view.phase === 'done' && view.session === sessionId) {
         return bar({
           percent: 100,
           label: tFn('progress.done'),
           title: tFn('progress.done'),
           state: 'done',
+          ariaLabel: tFn('progress.aria'),
+          live: true,
+        })
+      }
+      if (!running && view.phase === 'failed' && view.session === sessionId) {
+        return bar({
+          percent: Math.min(97, Math.max(1, view.percent)),
+          label: tFn('progress.failed'),
+          title: tFn('progress.failed'),
+          state: 'failed',
           ariaLabel: tFn('progress.aria'),
           live: true,
         })
@@ -744,20 +799,22 @@ window.__ModuleLoader__.load({
       const elapsed = startRef.current === 0 ? 0 : Date.now() - startRef.current
       const eta = etaRef.current
       const approx = tFn('progress.approx', { percent: view.percent })
-      const count = view.total === null
-        ? ''
-        : ` · ${tFn('progress.count', { done: view.done, total: view.total })}`
-      const lead = view.phase === 'stalled'
-        ? tFn('progress.stalled')
-        : view.phase === 'finishing' ? tFn('progress.finishing') : ''
-      const label = lead === '' ? `${approx}${count}` : `${lead} · ${approx}`
+      // Percentage first, supporting detail second: when the row is narrow the
+      // meta may be ellipsized, but the number is what the reader came for.
+      const parts = []
+      if (view.total !== null) {
+        parts.push(tFn('progress.count', { done: view.done, total: view.total }))
+      }
+      if (view.phase === 'stalled') parts.push(tFn('progress.stalled'))
+      else if (view.phase === 'finishing') parts.push(tFn('progress.finishing'))
+      const meta = parts.join(' · ')
       // With a todo list the number comes from the list, so an ETA next to it
       // would describe a different estimate: show the count instead.
       const title = view.total === null
         ? `${tFn('progress.title')} · ${clock(elapsed)} / ${tFn('progress.eta')} ${clock(eta)}`
         : `${tFn('progress.title')} · ${clock(elapsed)} · ${tFn('progress.count', { done: view.done, total: view.total })}`
 
-      return bar({ percent: view.percent, label, title, state: view.phase, ariaLabel: tFn('progress.aria') })
+      return bar({ percent: view.percent, label: approx, meta, title, state: view.phase, ariaLabel: tFn('progress.aria') })
     }
 
     /** No Session binding in this host: never running. */
@@ -810,7 +867,7 @@ window.__ModuleLoader__.load({
 .dsh-rp-track {
   position: relative;
   flex: none;
-  width: 120px;
+  width: clamp(72px, 16vw, 120px);
   height: 4px;
   border-radius: 2px;
   background: var(--dsw-alias-border-l1);
@@ -827,18 +884,32 @@ window.__ModuleLoader__.load({
   transition: transform .45s cubic-bezier(.22, .61, .36, 1);
 }
 .dsh-rp.is-done .dsh-rp-fill { background: var(--dsw-alias-state-success-primary); }
+.dsh-rp.is-failed .dsh-rp-fill { background: var(--dsw-alias-state-error-primary); }
+.dsh-rp.is-stalled .dsh-rp-fill { background: var(--dsw-alias-state-warn-primary); }
 .dsh-rp.is-waiting .dsh-rp-fill {
   width: 45%;
   transform: none;
   animation: dsh-rp-sweep 1.6s ease-in-out infinite;
 }
 .dsh-rp-label {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .01em;
+}
+.dsh-rp-pct {
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-rp-meta {
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: .01em;
+  color: var(--dsw-alias-label-tertiary);
 }
 @keyframes dsh-rp-in {
   from { opacity: 0; transform: translateY(2px); }
@@ -848,8 +919,26 @@ window.__ModuleLoader__.load({
   0% { transform: translateX(-110%); }
   100% { transform: translateX(240%); }
 }
-@media (max-width: 420px) {
-  .dsh-rp-track { width: 88px; }
+@media (max-width: 380px) {
+  .dsh-rp { gap: 6px; }
+  .dsh-rp-meta { display: none; }
+  .dsh-rp-track { width: 56px; }
+}
+/* Contrast preferences: the track and the number both need to survive a
+   washed-out display. */
+@media (prefers-contrast: more) {
+  .dsh-rp-track { height: 6px; border-radius: 3px; background: var(--dsw-alias-border-l2); }
+  .dsh-rp-fill { border-radius: 3px; }
+  .dsh-rp-pct { color: var(--dsw-alias-label-primary); }
+}
+/* Windows High Contrast / forced colors ignore custom backgrounds. */
+@media (forced-colors: active) {
+  .dsh-rp-track { border: 1px solid CanvasText; background: Canvas; }
+  .dsh-rp-fill,
+  .dsh-rp.is-done .dsh-rp-fill,
+  .dsh-rp.is-failed .dsh-rp-fill,
+  .dsh-rp.is-stalled .dsh-rp-fill { background: Highlight; }
+  .dsh-rp-pct, .dsh-rp-meta { color: CanvasText; }
 }
 @media (prefers-reduced-motion: reduce) {
   .dsh-rp { animation: none; }

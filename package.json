@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-task-progress",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Harness Web UI 插件：发请求后，在输入框上方显示这次请求大约完成到几成——有任务清单时按清单算，没有时按会话平均耗时估计。",
@@ -13,7 +13,7 @@
   "license": "MIT",
   "icon": "icon.svg",
   "engines": {
-    "dsh": ">=0.2.2-rc.5"
+    "dsh": ">=0.2.2-rc.1"
   },
   "exports": {
     ".": "./index.js",

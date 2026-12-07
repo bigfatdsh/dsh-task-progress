@@ -8,14 +8,21 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createDocument, mount, pure, session } from './harness.mjs'
 
+/** Flatten a React-ish vnode subtree to its text (the DOM's textContent). */
+function textOf(value) {
+  if (value === null || value === undefined || value === false) return ''
+  if (typeof value === 'string' || typeof value === 'number') return String(value)
+  if (Array.isArray(value)) return value.map(textOf).join('')
+  if (value.props !== undefined) return textOf(value.props.children)
+  return ''
+}
+
 /** Label text of the rendered row (`null` when nothing rendered). */
 function labelOf(node) {
   if (node === null || node === undefined) return null
   const children = node.props?.children
   const label = Array.isArray(children) ? children[children.length - 1] : null
-  const text = label?.props?.children
-  if (Array.isArray(text)) return text.length === 1 ? text[0] : text.join('')
-  return text ?? null
+  return textOf(label?.props?.children)
 }
 
 const percentOf = (node) => {
@@ -108,7 +115,8 @@ test('a guessed start is never taught to the average, a watched start is', () =>
     setNow(now() + 2_000)
     props2.useSession = session({ running: false })
     view2.settle()
-    assert.equal(view2.module.__test.etas.size, 1, 'a transition watched live is learned')
+    assert.equal(view2.module.__test.etas.size, 2, 'the session and the cross-session pace are learned')
+    assert.equal(view2.module.__test.etaOf('fresh'), 6_000, 'a new Session starts from the measured pace')
   })
 })
 
@@ -121,6 +129,25 @@ test('a failed turn does not pollute the learned average', () => {
   props.useSession = session({ running: false, lastAgentError: { message: 'boom' } })
   view.settle()
   assert.equal(view.module.__test.etas.size, 0, 'an errored turn is not a duration sample')
+})
+
+test('a failed turn says 出错 and never 完成', () => {
+  withHoldTimers((pending) => {
+    const props = runningProps({ running: false })
+    const view = mount(props)
+    view.settle()
+    props.useSession = session({ running: true })
+    view.settle()
+    view.fireTimers()
+    props.useSession = session({ running: false, lastAgentError: { message: 'boom' } })
+    const node = view.settle()
+    assert.notEqual(node, null, 'the failed turn keeps its row briefly')
+    assert.equal(labelOf(node), '出错')
+    assert.equal(node.props.className.includes('is-failed'), true)
+    assert.equal(node.props['aria-live'], 'polite')
+    assert.equal(node.props['aria-valuenow'] < 100, true, 'a failure is never reported as complete')
+    assert.equal(pending.length, 1, 'the failed hold is the only pending timer')
+  })
 })
 
 test('the parked start is heartbeated for background Sessions', () => {

@@ -52,6 +52,36 @@ test('the stylesheet is injected once and removed on dispose', () => {
   runtime.unmount()
 })
 
+test('the stylesheet adapts to narrow screens and contrast modes', () => {
+  const nodes = []
+  const doc = {
+    head: { append: (node) => void nodes.push(node) },
+    createElement: (tag) => ({
+      tag,
+      id: '',
+      textContent: '',
+      remove() {
+        const index = nodes.indexOf(this)
+        if (index >= 0) nodes.splice(index, 1)
+      },
+    }),
+    getElementById: (id) => nodes.find((node) => node.id === id) ?? null,
+    hidden: false,
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  const runtime = mount(idle, doc)
+  const css = nodes[0]?.textContent ?? ''
+  assert.match(css, /\.dsh-rp-pct/, 'the percentage has its own unclippable node')
+  assert.match(css, /\.dsh-rp-meta/, 'the supporting count may be ellipsized')
+  assert.match(css, /clamp\(72px, 16vw, 120px\)/, 'the track scales with the viewport')
+  assert.match(css, /@media \(max-width: 380px\)/, 'tiny screens drop the count')
+  assert.match(css, /@media \(prefers-contrast: more\)/, 'high contrast is honoured')
+  assert.match(css, /@media \(forced-colors: active\)/, 'forced colors are honoured')
+  assert.match(css, /\.dsh-rp\.is-failed/, 'an errored turn has its own colour')
+  runtime.unmount()
+})
+
 test('an idle session renders nothing at all', () => {
   const runtime = mount(idle)
   assert.equal(runtime.settle(), null)
@@ -271,7 +301,9 @@ test('learning clamps averages and ignores noise', () => {
   learn('d', 1_000)
   assert.equal(etaOf('d'), 6_000, 'very quick turns clamp to the floor')
   learn('b', 50)
-  assert.equal(etaOf('b'), 45_000, 'too-short turns are ignored')
+  assert.equal(etaOf('b'), etaOf('*'), 'too-short turns are ignored; the cross-session pace answers instead')
+  assert.notEqual(etaOf('b'), 50, 'the ignored sample never reaches any average')
   learn('c', 9_999_999)
   assert.equal(etaOf('c'), 900_000, 'the average is clamped')
+  assert.equal(etaOf('never-seen'), etaOf('*'), 'a brand-new Session starts from the measured pace')
 })

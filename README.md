@@ -12,11 +12,11 @@
 没有清单、没有人名、没有任务条目——只有一条进度和一个数字。模型空闲时这一行不存在；
 请求结束时显示「完成」，3 秒后自动收起。
 
-> 本仓库是 `bigfatdsh/dsh-task-progress` 0.1.0 的**适配增强版**（0.2.2），针对
-> DeepSeek Harness 0.2.2-rc.5 桌面端 / Web 端重做了进度模型、渲染性能和视觉对齐。
-> 上游只按耗时估计；这一版优先读会话自己的任务清单。
-> 0.2.2 修掉了几处真实的账目问题：完成态不再跨会话残留、后台会话的起点有心跳、
-> 猜测的起点不会污染平均耗时、以错误结束的轮次不再被当成样本。
+> 本仓库是 `bigfatdsh/dsh-task-progress` 0.1.0 的**适配增强版**（0.3.0），针对
+> DeepSeek Harness 0.2.2-rc.1（手机 / Web / 桌面同一份代码）重做了进度模型、渲染性能
+> 和视觉对齐。上游只按耗时估计；这一版优先读会话自己的任务清单。
+> 0.3.0 在 0.2.2 的账目修复之上，补齐了这台设备真正跑得起来的契约、窄屏下的数字可见性、
+> 高对比度 / 强制配色，以及「出错」不再冒充「完成」的收尾状态。
 
 ## 它怎么估这个百分比
 
@@ -52,6 +52,18 @@
 换强调色都跟着变；宽度公式与内置「任务」卡片（`conversation.input.dock` 里 `order: 0`
 那一项）一致，两行共用同一个左右边界，不会一宽一窄。
 
+## 手机与可访问性适配（0.3.0）
+
+- **数字永不被截断**：百分比独占一个 `flex:none` 节点，`3/7` 和「仍在处理」放在可省略的
+  第二段；屏幕很窄时先隐藏副文案，而不是把 `约 62%` 省略成 `约 6…`。
+- **轨道跟随视口**：`clamp(72px, 16vw, 120px)`，小屏不挤、平板不短；`≤380px` 再收一档。
+- **偏好配色**：`prefers-contrast: more` 加粗轨道并提升数字对比度；`forced-colors: active`
+  改用系统 `Highlight` / `CanvasText`，Windows 高对比度下仍然看得见。
+- **出错不冒充完成**：以 agent error 结束的轮次显示红色「出错」并停留 5 秒，
+  百分比停在它真正走到的位置（最多 97%），同时不进入平均耗时样本。
+- **更聪明的第一眼**：新会话没有历史时，先借用本浏览器跨会话学习的平均耗时，
+  而不是固定 45 秒。
+
 ## 性能
 
 - 每秒一次 tick；只有**显示出来的数字真的变了**才 `setState`，不是每秒一动。
@@ -62,11 +74,11 @@
 ## 装 / 卸
 
 ```sh
-npx -p @deepseek-ai/dsh dsh plugin --profile desktop add link:/绝对路径/dsh-task-progress
+npx -p @deepseek-ai/dsh dsh plugin --profile web add link:/绝对路径/dsh-task-progress
 ```
 
 装完**刷新页面**（浏览器半端在页面加载时装配）。卸载：插件管理里移除「请求进度」，
-或 `dsh plugin --profile desktop remove @local/dsh-task-progress`。
+或 `dsh plugin --profile web remove @local/dsh-task-progress`（桌面版把 `web` 换成 `desktop`）。
 
 ## 改手感
 
@@ -74,7 +86,7 @@ npx -p @deepseek-ai/dsh dsh plugin --profile desktop add link:/绝对路径/dsh-
 
 | 常量 / 函数 | 含义 |
 | --- | --- |
-| `ETA_DEFAULT` / `ETA_MIN` / `ETA_MAX` | 首猜 45 秒，学习结果夹在 6 秒 ~ 15 分钟 |
+| `ETA_DEFAULT` / `ETA_MIN` / `ETA_MAX` | 无历史时首猜 45 秒（有跨会话均值就先用它），学习结果夹在 6 秒 ~ 15 分钟 |
 | `CURVE_K` | 时间曲线的陡度，越大越快冲到上限 |
 | `STALL_FACTOR` | 超过平均值多少倍算「卡住」 |
 | `TICK_MS` / `HOLD_MS` | 刷新节奏 / 完成态停留 |
@@ -101,7 +113,7 @@ npx -p @deepseek-ai/dsh dsh plugin --profile desktop add link:/绝对路径/dsh-
 ## 自测与测评
 
 ```sh
-node --test "test/*.test.mjs"   # 25 项契约测试
+node --test "test/*.test.mjs"   # 27 项契约测试
 node tools/evaluate.mjs         # 100 分制测评（九个维度，逐项扣分）
 ```
 

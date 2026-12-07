@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0 — 2026-12-07
+
+适配回本机实际运行的 DeepSeek Harness 0.2.2-rc.1，并补齐窄屏与可访问性。
+
+### Fixed
+
+- 引擎下限从 rc.5 降到 rc.1。0.2.2 用到的客户端契约（dock 的 `useSessions` /
+  `useProjection` / `useSession`、客户端 `sessions` 服务、`--dsw-alias-*` 与
+  `--dsh-composer-*` 令牌）在 rc.1 上逐项复核存在；rc.5 的门槛会让插件在这台机器上
+  完全装不上。
+- 以 agent error 结束的轮次不再显示 100%「完成」，改为红色「出错」停留 5 秒；百分比
+  停在真正走到的位置（≤97%），且仍不进入平均耗时样本。
+- 百分比与副文案拆成两个节点：窄屏先省略 `3/7`，不再把 `约 62%` 截成 `约 6…`。
+
+### Changed
+
+- 新会话的首次估计优先使用跨会话学习的平均耗时（0.7 旧 + 0.3 新），45 秒只是最后的兜底。
+- 轨道宽度改为 `clamp(72px, 16vw, 120px)`；`≤380px` 收起副文案并缩到 56px。
+- 新增 `prefers-contrast: more` 与 `forced-colors: active` 配色；长时间无清单且超过
+  2.5 倍 ETA 时，进度条改用 warn 色。
+- 测试从 25 项增至 27 项；评分脚本同步 rc.1 门槛、全局均值语义与嵌套文本读取。
+
 ## 0.2.2 — 2026-12-07
 
 Hardening release after an external review of the 0.2.1 bundle.
