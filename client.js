@@ -62,7 +62,6 @@ window.__ModuleLoader__.load({
      */
     const TURN_STORE_KEY = 'dsh-task-progress.turn.v2'
     const TURN_HEARTBEAT_MS = 30_000
-    const TURN_RESUME_MAX_MS = 3_600_000
     /** How many Sessions' parked turns survive at once. */
     const TURN_STORE_MAX = 16
     /** Random per page load: a record from this page needs no heartbeat. */
@@ -162,18 +161,21 @@ window.__ModuleLoader__.load({
      *
      * @param sessionId - session the row belongs to.
      */
-    function readTurn(sessionId) {
-      if (sessionId === undefined) return 0
+    function readTurnRecord(sessionId) {
+      if (sessionId === undefined) return null
       const saved = readTurnMap()[String(sessionId)]
-      if (saved === null || saved === undefined || typeof saved !== 'object') return 0
-      const startedAt = saved.startedAt
-      if (!Number.isFinite(startedAt)) return 0
+      if (saved === null || saved === undefined || typeof saved !== 'object') return null
+      if (!Number.isFinite(saved.startedAt) || !Number.isFinite(saved.updatedAt)) return null
       const now = Date.now()
-      if (now - startedAt > TURN_RESUME_MAX_MS) return 0
-      if (saved.pageId === PAGE_ID) return startedAt
-      if (!Number.isFinite(saved.updatedAt)) return 0
-      if (now - saved.updatedAt > TURN_HEARTBEAT_MS) return 0
-      return startedAt
+      // A record written by this page load is ours; a record from an earlier
+      // page load is only trusted while its heartbeat is fresh.
+      if (saved.pageId !== PAGE_ID && now - saved.updatedAt > TURN_HEARTBEAT_MS) return null
+      return { startedAt: saved.startedAt, exact: saved.exact === true }
+    }
+
+    function readTurn(sessionId) {
+      const record = readTurnRecord(sessionId)
+      return record === null ? 0 : record.startedAt
     }
 
     /**
@@ -226,6 +228,41 @@ window.__ModuleLoader__.load({
     let hasLooked = false
     /** Turns already folded into the average, so neither observer learns twice. */
     const learnedTurns = new Set()
+    /** One 30s park-refresh timer, alive only while a tracked turn runs. */
+    let heartbeat = 0
+
+    /**
+     * Refresh the parked start of every running turn.
+     *
+     * Without this, a turn that starts in a background Session and is later
+     * resumed in a fresh page load would be older than the heartbeat window and
+     * silently restart the clock.
+     */
+    function beatTurns() {
+      for (const [key, turn] of runningSince) {
+        saveTurn(key, turn.startedAt, turn.exact)
+      }
+    }
+
+    function armHeartbeat() {
+      if (heartbeat !== 0) return
+      if (typeof window === 'undefined' || typeof window.setInterval !== 'function') return
+      heartbeat = window.setInterval(() => {
+        if (runningSince.size === 0) {
+          stopHeartbeat()
+          return
+        }
+        beatTurns()
+      }, TURN_HEARTBEAT_MS)
+    }
+
+    function stopHeartbeat() {
+      if (heartbeat === 0) return
+      if (typeof window !== 'undefined' && typeof window.clearInterval === 'function') {
+        window.clearInterval(heartbeat)
+      }
+      heartbeat = 0
+    }
 
     /**
      * Teach the average exactly once per turn.
@@ -257,20 +294,22 @@ window.__ModuleLoader__.load({
         if (summary === null || summary === undefined || summary.running !== true) continue
         seen.add(key)
         if (runningSince.has(key)) continue
-        const parked = readTurn(key)
-        const startedAt = parked === 0 ? now : parked
+        const parked = readTurnRecord(key)
+        const startedAt = parked === null ? now : parked.startedAt
         // A transition watched live is exact; a turn already running on the
         // first look is only exact when a parked record vouches for it.
-        const exact = parked !== 0 ? true : hasLooked
-        runningSince.set(key, { startedAt, exact })
+        const exact = parked === null ? hasLooked : parked.exact
+        runningSince.set(key, { startedAt, exact, high: 0 })
         saveTurn(key, startedAt, exact)
       }
+      if (runningSince.size > 0) armHeartbeat()
       for (const [key, turn] of [...runningSince]) {
         if (seen.has(key)) continue
         runningSince.delete(key)
         clearTurn(key)
         if (turn.exact) learnTurn(key, turn.startedAt)
       }
+      if (runningSince.size === 0) stopHeartbeat()
       hasLooked = true
     }
 
@@ -284,10 +323,13 @@ window.__ModuleLoader__.load({
       const key = String(sessionId)
       const tracked = runningSince.get(key)
       if (tracked !== undefined) return tracked
-      const parked = readTurn(key)
-      const turn = { startedAt: parked === 0 ? Date.now() : parked, exact: parked !== 0 }
+      const parked = readTurnRecord(sessionId)
+      const turn = parked === null
+        ? { startedAt: Date.now(), exact: false, high: 0 }
+        : { startedAt: parked.startedAt, exact: parked.exact, high: 0 }
       runningSince.set(key, turn)
       saveTurn(key, turn.startedAt, turn.exact)
+      armHeartbeat()
       return turn
     }
 
@@ -426,8 +468,10 @@ window.__ModuleLoader__.load({
      * @param state - `todoProgress` result or `null`.
      */
     function blend(timePercent, state) {
-      if (state === null) return timePercent
-      return Math.min(97, Math.max(1, Math.round(state.percent * 0.75 + timePercent * 0.25)))
+      const time = Number.isFinite(timePercent) ? timePercent : 0
+      if (state === null) return Math.min(97, Math.max(1, Math.round(time)))
+      const list = Number.isFinite(state?.percent) ? state.percent : 0
+      return Math.min(97, Math.max(1, Math.round(list * 0.75 + time * 0.25)))
     }
 
     /**
@@ -442,9 +486,25 @@ window.__ModuleLoader__.load({
       return `${minutes}:${String(seconds).padStart(2, '0')}`
     }
 
-    /** Identity fallback for a host that did not hand the entry a `t`. */
-    function identity(key) {
-      return key
+    /**
+     * Fallback for a host that did not hand the entry a `t`.
+     *
+     * It uses the built-in Chinese dictionary (the bundle's source language)
+     * and the same `{name}` interpolation as the host, so a degraded host shows
+     * readable copy instead of raw `progress.*` keys.
+     */
+    function fallbackT(key, params) {
+      const template = zh[key] !== undefined ? zh[key] : (en[key] !== undefined ? en[key] : String(key))
+      if (params === undefined) return template
+      return template.replace(/\{(\w+)\}/g, (match, name) => (
+        params[name] === undefined ? match : String(params[name])
+      ))
+    }
+
+    /** Stable content fingerprint for stale-list detection across projection rebuilds. */
+    function printTodos(list) {
+      if (!Array.isArray(list)) return ''
+      return list.map((item) => `${item?.status ?? '?'}:${String(item?.content ?? '')}`).join('\u0001')
     }
 
     /**
@@ -452,7 +512,7 @@ window.__ModuleLoader__.load({
      *
      * @param props - render inputs.
      */
-    function bar({ percent, label, title, state, ariaLabel }) {
+    function bar({ percent, label, title, state, ariaLabel, live = false }) {
       const indeterminate = percent === null
       return h(
         'div',
@@ -460,6 +520,8 @@ window.__ModuleLoader__.load({
           className: `dsh-rp is-${state}`,
           role: 'progressbar',
           'aria-label': ariaLabel ?? label,
+          'aria-live': live ? 'polite' : undefined,
+          'aria-atomic': live ? 'true' : undefined,
           'aria-valuemin': 0,
           'aria-valuemax': 100,
           'aria-valuenow': indeterminate ? undefined : percent,
@@ -493,12 +555,13 @@ window.__ModuleLoader__.load({
 
       const running = readSession((snapshot) => snapshot.running === true) === true
       const waiting = readSession((snapshot) => snapshot.awaitingFirstTurn === true) === true
+      const failed = readSession((snapshot) => snapshot.lastAgentError !== undefined && snapshot.lastAgentError !== null) === true
       const todos = readProjection('todos') ?? null
       // Every Session's summary, not just this one: a turn that starts while you
       // are looking at another Session still gets its clock.
       const sessionsById = readSessions((snapshot) => snapshot.byId)
 
-      const [view, setView] = useState({ percent: 0, phase: 'idle', done: null, total: null })
+      const [view, setView] = useState({ percent: 0, phase: 'idle', done: null, total: null, session: undefined })
       const startRef = useRef(0)
       const exactRef = useRef(false)
       // Seeded with the first render's value: a turn already running when the
@@ -507,7 +570,7 @@ window.__ModuleLoader__.load({
       const highRef = useRef(0)
       const sessionRef = useRef(sessionId)
       const todosRef = useRef(todos)
-      const startTodosRef = useRef(undefined)
+      const startPrintRef = useRef('')
       const etaRef = useRef(ETA_DEFAULT)
       todosRef.current = todos
 
@@ -519,27 +582,32 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const wasRunning = prevRunningRef.current
         prevRunningRef.current = running
-        // A different Session means a different clock.
-        if (sessionRef.current !== sessionId) {
+        // A different Session means a different clock. `switched` also keeps a
+        // pre-existing turn's guess from being promoted to an exact start.
+        const switched = sessionRef.current !== sessionId
+        if (switched) {
           sessionRef.current = sessionId
           startRef.current = 0
           highRef.current = 0
         }
 
+        if (running && sessionId === undefined) return undefined
+
         if (running) {
           if (startRef.current === 0) {
             const turn = startOf(sessionId)
             startRef.current = turn.startedAt
-            // A transition this row watched (idle → running) is exact even when
-            // the tracker had to guess.
-            exactRef.current = turn.exact || wasRunning === false
+            // A transition this row watched on the same Session (idle →
+            // running) is exact even when the tracker had to guess.
+            exactRef.current = turn.exact || (!switched && wasRunning === false)
           }
           let lastBeat = Date.now()
-          highRef.current = 0
+          const runningTurn = runningSince.get(String(sessionId))
+          highRef.current = runningTurn === undefined ? 0 : runningTurn.high ?? 0
           etaRef.current = etaOf(sessionId)
           // A list left over from the previous turn reads "5/5 done" the moment
-          // this one starts. Trust it only once the model rewrites it.
-          startTodosRef.current = todosRef.current
+          // this one starts. Trust it only once its content changes.
+          startPrintRef.current = printTodos(todosRef.current)
 
           let timer = 0
           const step = () => {
@@ -552,11 +620,13 @@ window.__ModuleLoader__.load({
             const eta = etaRef.current
             const list = todosRef.current
             const raw = todoProgress(list)
-            const stale = raw !== null && raw.done === raw.total && list === startTodosRef.current
+            const stale = raw !== null && raw.done === raw.total && printTodos(list) === startPrintRef.current
             const state = stale ? null : raw
             const timePercent = estimate(elapsed, eta)
             const percent = Math.max(highRef.current, blend(timePercent, state))
             highRef.current = percent
+            const trackedTurn = runningSince.get(String(sessionId))
+            if (trackedTurn !== undefined) trackedTurn.high = percent
             const phase = state === null && elapsed > eta * STALL_FACTOR
               ? 'stalled'
               : percent >= 97 ? 'finishing' : 'running'
@@ -567,8 +637,9 @@ window.__ModuleLoader__.load({
               && previous.phase === phase
               && previous.done === done
               && previous.total === total
+              && previous.session === sessionId
                 ? previous
-                : { percent, phase, done, total }
+                : { percent, phase, done, total, session: sessionId }
             ))
           }
           const startTick = () => {
@@ -601,8 +672,9 @@ window.__ModuleLoader__.load({
             if (startRef.current !== 0) saveTurn(sessionId, startRef.current, exactRef.current)
           }
 
+          // A background tab gets one snapshot, not a 1Hz wake-up.
           step()
-          startTick()
+          if (typeof document === 'undefined' || !document.hidden) startTick()
           if (typeof document !== 'undefined') {
             document.addEventListener('visibilitychange', onVisibility)
           }
@@ -625,30 +697,41 @@ window.__ModuleLoader__.load({
 
         // Turn ended: learn its duration, flash 100%, then get out of the way.
         const startedAt = startRef.current
-        if (startedAt === 0) return undefined
+        if (startedAt === 0) {
+          // A done flash belongs to the Session that produced it. Without this
+          // a Session switch during the 3s hold would leave "完成" on screen.
+          setView((previous) => (previous.phase === 'done' ? { percent: 0, phase: 'idle', done: null, total: null, session: undefined } : previous))
+          return undefined
+        }
         startRef.current = 0
-        clearTurn(sessionId)
+        if (sessionId !== undefined) clearTurn(sessionId)
         // `learnTurn` dedupes, so the tracker may also fold this same turn.
-        if (exactRef.current) learnTurn(sessionId, startedAt)
+        // A turn that ended with an agent error taught us nothing about how
+        // long a successful turn takes, so it must not move the average.
+        if (exactRef.current && !failed) learnTurn(sessionId, startedAt)
         highRef.current = 0
-        setView({ percent: 100, phase: 'done', done: null, total: null })
-        const hold = setTimeout(() => setView({ percent: 0, phase: 'idle', done: null, total: null }), HOLD_MS)
+        setView({ percent: 100, phase: 'done', done: null, total: null, session: sessionId })
+        const hold = setTimeout(() => setView({ percent: 0, phase: 'idle', done: null, total: null, session: undefined }), HOLD_MS)
         return () => clearTimeout(hold)
       }, [running, sessionId])
 
-      const tFn = typeof t === 'function' ? t : identity
+      const tFn = typeof t === 'function' ? t : fallbackT
 
-      if (view.phase === 'done') {
+      if (view.phase === 'done' && view.session === sessionId) {
         return bar({
           percent: 100,
           label: tFn('progress.done'),
           title: tFn('progress.done'),
           state: 'done',
           ariaLabel: tFn('progress.aria'),
+          live: true,
         })
       }
       if (!running) return null
-      if (waiting) {
+      // The first frame of a turn, and the first frame after a Session switch,
+      // have no number yet. Show the honest indeterminate state instead of a
+      // stale percentage from the previous turn.
+      if (waiting || view.phase === 'idle' || view.session !== sessionId) {
         return bar({
           percent: null,
           label: tFn('progress.preparing'),
@@ -704,17 +787,16 @@ window.__ModuleLoader__.load({
     var(--dsh-composer-side-clearance, 16px) -
     var(--dsh-composer-side-clearance, 16px) -
     var(--dsh-composer-dock-inset, 8px) -
-    var(--dsh-composer-dock-inset, 8px) -
     var(--dsh-composer-dock-inset, 8px)
   );
   max-width: calc(
     var(--dsh-composer-card-max-width, 720px) -
     var(--dsh-composer-dock-inset, 8px) -
-    var(--dsh-composer-dock-inset, 8px) -
     var(--dsh-composer-dock-inset, 8px)
   );
   margin: 0 auto;
-  padding: 0 2px;
+  /* Same inner edge as the built-in Todo card in conversation.input.dock. */
+  padding: 0 var(--dsh-composer-dock-inset, 8px);
   color: var(--dsw-alias-label-tertiary);
   /* The composer's secondary type scale: follows the appearance font setting
      instead of pinning a pixel size the user cannot change. */
@@ -779,9 +861,15 @@ window.__ModuleLoader__.load({
     opacity: .55;
   }
 }
+[dir="rtl"] .dsh-rp-fill { transform-origin: right center; }
+[dir="rtl"] .dsh-rp.is-waiting .dsh-rp-fill { animation-name: dsh-rp-sweep-rtl; }
+@keyframes dsh-rp-sweep-rtl {
+  0% { transform: translateX(110%); }
+  100% { transform: translateX(-240%); }
+}
 `
 
-    const inject = ['slots', 'locale']
+    const inject = ['slots', 'locale', 'sessions']
 
     /**
      * Register the stylesheet, the dictionaries and the dock entry.
@@ -805,6 +893,28 @@ window.__ModuleLoader__.load({
 
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'task-progress: dictionaries')
 
+      // Watch every Session from the plugin, not from the row: the dock entry
+      // only exists while a Conversation is on screen, but a background turn
+      // can start and finish while the user is elsewhere. Without this the
+      // tracker would miss a turn boundary and inherit the previous start.
+      ctx.effect(() => {
+        const list = ctx.sessions?.list
+        if (list === undefined || typeof list.getSnapshot !== 'function') return () => {}
+        const observe = () => {
+          try {
+            observeSessions(list.getSnapshot()?.byId)
+          } catch {
+            // A host contract drift must never take the whole UI down.
+          }
+        }
+        observe()
+        const off = typeof list.subscribe === 'function' ? list.subscribe(observe) : undefined
+        return () => {
+          if (typeof off === 'function') off()
+          stopHeartbeat()
+        }
+      }, 'task-progress: session tracking')
+
       ctx.slots.inject(SLOT, () => ctx.slots.register(
         { name: SLOT, id: 'request-progress', order: ORDER, locale: NS },
         RequestProgress,
@@ -824,11 +934,15 @@ window.__ModuleLoader__.load({
         blend,
         clock,
         readTurn,
+        readTurnRecord,
         saveTurn,
         clearTurn,
         observeSessions,
         startOf,
         learnTurn,
+        printTodos,
+        fallbackT,
+        stopHeartbeat,
         runningSince,
         etas,
       },

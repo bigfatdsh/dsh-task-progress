@@ -3,6 +3,10 @@
 `node tools/evaluate.mjs` 的九维 100 分制评分历史。只有分数不低于上一次的改动才会保留；
 掉分的改动一律回滚（下面第六条是一次真实的回滚演示）。
 
+> 2026-12-07：旧评测有 40 分来自 grep / 文件存在 / 本机 profile 状态，5 个真实缺陷变异
+> 零扣分，100/100 不构成质量证据。评测已重写为 hermetic 行为评测（见「第三方复审」），
+> 因此新旧分数不可直接比较，下表保留旧记录供追溯。
+
 | 轮次 | 分数 | 失败项 | 处理 |
 | --- | --- | --- | --- |
 | 基线（0.2.0 首版） | **77/100** | packaging ×3、behavior ×1、robustness ×2、i18n ×1、style ×1、docs ×1 | 见下 |
@@ -10,6 +14,8 @@
 | 修复后 | **100/100** | — | 通过 |
 | 变异测试 | **98/100** | performance ×1（把 `TICK_MS` 改成 250ms、删掉入场动画） | 分数下降即回滚，恢复后回到 **100/100** |
 | 会话切换缺陷 | **100/100** | 新增「切换会话不重置」检查：先故意禁用全局 tracker，「switched at 1%」→ 96/100，确认检查抓得住这个 bug，再修好回到 **100/100** |
+| 第三方复审基线（0.2.2，新评测） | **82/100** | packaging ×3、robustness ×1、performance ×2、docs ×2 | 先按真实缺陷定价，再修，见下 |
+| 修复后 | **99/100** | docs ×1（本节待补） | 见「第三方复审」 |
 
 ## 基线跑出来的真实问题
 
@@ -59,3 +65,51 @@
 | style | 5 | 只用主题令牌、几何与内置任务卡一致 |
 | docs | 5 | README 结构、文档与代码常量一致 |
 | integration | 5 | profile 依赖、bundle 启用、符号链接解析 |
+
+## 第三方复审（2026-12-07，0.2.2）
+
+复审不是读 README：逐行读了 `client.js` / 旧 `evaluate.mjs` / 测试，并把 DSH 0.2.2-rc.5
+的宿主前端从 `app.asar` 里解出来核对契约（槽位 `conversation.input.dock`、标准的
+`useSessions` / `useProjection` / `sessionId` / `t`、`ctx.locale.register` 的返回值和
+`meta.detail` 约定）。
+
+### 发现的真实问题
+
+| # | 级别 | 问题 | 处理 |
+| --- | --- | --- | --- |
+| 1 | P1 | 一轮结束后的「完成」3 秒内切会话，hold 定时器被 cleanup 清掉、新 effect 直接 return，`view.phase` 停在 `done`，新会话一直显示「完成」 | 完成态绑定 `view.session`；切会话时复位；两道独立防线 |
+| 2 | P1 | `saveTurn` 存了 `exact`，`readTurn` 只返回 `startedAt`，猜测起点被当精确值学习；`wasRunning` 还是上一个会话的值，切进已在跑的会话会把猜测升格为 exact | 持久化并读回 `exact`；只在「同一会话 + 看着 idle→running」时才算 transition |
+| 3 | P1 | 心跳只由当前行写；后台会话跨刷新时记录过期，刷新后从 1% 重来 | 把观察抬到 `apply` 里的 `ctx.sessions` 订阅，并对所有 running 会话每 30 秒落心跳 |
+| 4 | P2 | 旧清单靠数组引用判定「上一轮残留」，宿主重建投影数组就失效，开局直接 97% | 改内容指纹（status + content）判定 |
+| 5 | P2 | 任何 `running→false` 都学习，报错轮次也会污染平均耗时 | 快照带 `lastAgentError` 时不学习；取消没有可靠的快照信号，仍只受 <500ms 噪声门槛约束（未完全解决） |
+| 6 | P2 | 单调高水位只在组件 ref 里，切走再回来会回退 | 高水位存进 `runningSince` 的 turn 记录 |
+| 7 | P2 | 隐藏页里挂载仍然先起 1s 定时器，下一帧才停 | 挂载时先看 `document.hidden` |
+| 8 | P2 | 宿主没给 `t` 时直接渲染 `progress.approx` 原始键 | 用内置词典 + `{name}` 插值兜底 |
+| 9 | P2 | 宽度公式比内置任务卡多减一个 dock inset、padding 也不同，README 的「同一左右边界」不成立 | 与宿主 `.dock` 对齐：2 个 dock inset + `padding: 0 dock-inset` |
+| 10 | P2 | `engines.dsh` 写 rc.1 但只在 rc.5 验证；`files` 不含 `test` 而 `scripts.test` 指向它；无 `repository` / `author` / `CHANGELOG` / CI | 抬到 rc.5，补齐清单、元数据、CI |
+| 11 | P0（证据） | 旧评测 40 分来自 grep / 文件存在 / 本机 profile 状态；5 个真实缺陷变异零扣分；`engines.dsh:"x"` 也算通过 | 重写评测为 hermetic 行为评测（44 项，44 分权重分别覆盖九维），删除本机 profile 依赖 |
+
+### 变异测试（新评测，基线 100）
+
+每个变异在 `/tmp` 的完整副本上只改一处，跑 `node tools/evaluate.mjs --json`：
+
+| 变异 | 分数 | 抓住它的检查 |
+| --- | --- | --- |
+| 完成态：同时移除渲染护栏与复位 | 95 | behavior / done never leaks across Sessions |
+| 隐藏页仍起 1s 定时器 | 94 | performance / hidden tab does not repaint |
+| 旧清单改回数组引用判定 | 95 | behavior / a rebuilt all-done list stays stale |
+| `blend` 去掉非有限保护 | 96 | robustness / non-finite inputs |
+| 不再安放心跳定时器 | 97 | performance / tick cadence |
+| 失败轮次也学习 | 98 | behavior / the learned average is not poisoned |
+| 持久化 `exact` 被丢弃 | 99 | behavior / reload resume honours the heartbeat |
+
+注意：完成态有两道独立防线（渲染时按会话门控、切会话时复位），只拆一道不会掉分，
+这属于防御纵深，不是评测漏检；两道都拆才会掉到 95。
+
+### 这一轮之后
+
+- 44 项检查全过，**100/100**；测试 25 项全过。
+- 旧分数与新分数不可比：新评测会真的执行 `client.js`，旧评测连 `startTick()` 都没有
+  驱动过一次。
+- 仍属**自评**，不是第三方认证。缓解手段是：检查项机械、行为项执行真实代码、
+  记录变异测试、`ci/verify.sh` 在任意 runner 上重跑同一套命令。

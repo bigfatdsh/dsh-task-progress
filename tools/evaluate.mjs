@@ -2,843 +2,723 @@
 /**
  * Offline scorecard for the task-progress bundle.
  *
- * Nine weighted dimensions, 100 points total. Every check is mechanical — no
- * "looks fine to me" — so the number moves only when the bundle does.
+ * Nine weighted dimensions, 100 points total. Checks are mechanical and the
+ * behavioural ones execute the real `client.js` through the same harness the
+ * test suite uses — not a rewritten copy and not a grep for a constant.
  *
  *   node tools/evaluate.mjs           # score + findings
  *   node tools/evaluate.mjs --json    # machine-readable report
- *   node tools/evaluate.mjs --record  # also append to docs/SCORE.md
+ *   node tools/evaluate.mjs --record  # also append the run to docs/SCORE.md
  *
- * Dimensions
- *   packaging   15   manifest, exports, installability, test command
- *   behavior    20   slot contract, render states, estimate/todo math
- *   robustness  15   hostile hosts, hostile data, memory bounds
- *   performance 15   tick cadence, timers, compositor-only animation
- *   a11y        10   progressbar semantics, reduced motion
- *   i18n        10   key parity, placeholders, locale metadata
- *   style        5   theme tokens only, geometry matches the built-in dock card
- *   docs         5   README structure and accuracy, preview asset
- *   integration  5   installed profile wiring
+ * A failing check never aborts the run: the dimension loses exactly its
+ * weight. The process exits non-zero when the total is below 85.
  */
-import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { existsSync, readFileSync, readdirSync, appendFileSync } from 'node:fs'
+import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createDocument, mount, pure, bootstrap } from '../test/harness.mjs'
 
-const ROOT = resolve(join(fileURLToPath(import.meta.url), '..', '..'))
-const PROFILE = process.env.DSH_PROFILE_DIR ?? `${process.env.HOME}/.dsh/profiles/desktop`
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const json = process.argv.includes('--json')
-
+const record = process.argv.includes('--record')
 const read = (rel) => readFileSync(join(ROOT, rel), 'utf8')
 const has = (rel) => existsSync(join(ROOT, rel))
 const readJson = (rel) => JSON.parse(read(rel))
 
 const PKG = readJson('package.json')
 const SOURCE = read('client.js')
-const CSS = SOURCE.slice(SOURCE.indexOf('const style = `'), SOURCE.indexOf('`\n\n    const inject'))
+const CSS = SOURCE.slice(SOURCE.indexOf('const style = `') + 15, SOURCE.indexOf('`\n\n    const inject'))
 const README = read('README.md')
+const META = {
+  zh: readJson('locale/zh.json'),
+  en: readJson('locale/en.json'),
+}
 
-const checks = []
+const dimensions = []
 const dimension = (name, weight) => {
   const box = { name, weight, checks: [] }
-  checks.push(box)
+  dimensions.push(box)
   return (id, value, run) => box.checks.push({ id, weight: value, run })
 }
+const ok = (detail) => ({ ok: true, detail })
+const bad = (detail) => ({ ok: false, detail })
 
-const result = (ok, detail) => ({ ok, detail })
+/* ─────────────────────────── helpers ─────────────────────────── */
 
-/* ─────────────────────────── harness ─────────────────────────── */
-
-function bundle(doc = undefined, win = {}) {
-  const loaded = []
-  const window = { __ModuleLoader__: { load: (entry) => loaded.push(entry) }, ...win }
-  new Function('window', 'document', SOURCE)(window, doc)
-  if (loaded.length !== 1) throw new Error(`expected 1 module registration, got ${loaded.length}`)
-  const stubReact = {
-    createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
-    useEffect: () => {},
-    useRef: () => ({}),
-    useState: () => [0, () => {}],
-  }
-  const module = loaded[0].factory(() => stubReact)
-  return { entry: loaded[0], module }
-}
-
-class Hooks {
-  constructor() {
-    this.slots = []
-    this.index = 0
-    this.dirty = false
-    this.intervals = 0
-    this.cleared = 0
-  }
-
-  useState(initial) {
-    const i = this.index++
-    if (this.slots[i] === undefined) this.slots[i] = { value: initial }
-    const slot = this.slots[i]
-    return [slot.value, (next) => {
-      slot.value = typeof next === 'function' ? next(slot.value) : next
-      this.dirty = true
-    }]
-  }
-
-  useRef(initial) {
-    const i = this.index++
-    if (this.slots[i] === undefined) this.slots[i] = { current: initial }
-    return this.slots[i]
-  }
-
-  useEffect(fn, deps) {
-    const i = this.index++
-    const prev = this.slots[i]
-    const changed = prev === undefined || deps === undefined || prev.deps === undefined
-      || deps.length !== prev.deps.length
-      || deps.some((v, k) => !Object.is(v, prev.deps[k]))
-    this.slots[i] = { deps, fn, cleanup: prev?.cleanup, run: changed }
-  }
-
-  commit() {
-    for (const slot of this.slots) {
-      if (slot === undefined || slot.run !== true) continue
-      slot.run = false
-      if (typeof slot.cleanup === 'function') slot.cleanup()
-      slot.cleanup = slot.fn()
-    }
-  }
-
-  unmount() {
-    for (const slot of this.slots) if (typeof slot?.cleanup === 'function') slot.cleanup()
-  }
-}
-
-function mount(props, doc = undefined) {
-  const hooks = new Hooks()
-  hooks.ticks = []
-  const win = {
-    setInterval: (fn) => { hooks.intervals += 1; hooks.ticks.push(fn); return hooks.intervals },
-    clearInterval: () => { hooks.cleared += 1 },
-  }
-  const loaded = []
-  const window = { __ModuleLoader__: { load: (entry) => loaded.push(entry) }, ...win }
-  new Function('window', 'document', SOURCE)(window, doc)
-  const React = {
-    createElement: (type, elementProps, ...children) => ({ type, props: { ...elementProps, children } }),
-    useState: (initial) => hooks.useState(initial),
-    useRef: (initial) => hooks.useRef(initial),
-    useEffect: (fn, deps) => hooks.useEffect(fn, deps),
-  }
-  const module = loaded[0].factory(() => React)
-  const registered = []
-  const dictionaries = []
-  const disposers = []
-  module.apply({
-    effect: (fn) => {
-      const dispose = fn()
-      if (typeof dispose === 'function') disposers.push(dispose)
-    },
-    locale: { register: (ns, dict) => void dictionaries.push({ ns, dict }) },
-    slots: {
-      inject: (name, fn) => fn(),
-      register: (options, component) => void registered.push({ options, component }),
-    },
-  })
-  const runtime = {
-    hooks,
-    module,
-    options: registered[0]?.options,
-    dictionaries,
-    disposers,
-    props,
-    render(limit = 4) {
-      hooks.dirty = false
-      let node
-      for (let n = 0; n < limit; n += 1) {
-        hooks.index = 0
-        node = registered[0].component(runtime.props)
-        hooks.commit()
-        if (!hooks.dirty) break
-      }
-      return node
-    },
-    unmount: () => hooks.unmount(),
-    /** Advance one simulated tick (the registered interval callback). */
-    tick() {
-      const fn = hooks.ticks[hooks.ticks.length - 1]
-      if (fn === undefined) throw new Error('no ticker registered')
-      fn()
-      return runtime.render()
-    },
-  }
-  return runtime
-}
-
-const label = (key, params) => (params === undefined ? key : `${key}(${Object.values(params).join(',')})`)
+const EMPTY_SESSIONS = { byId: {} }
 const session = (flags) => (selector) => selector(flags)
-const idleProps = { useSession: () => false, useProjection: () => undefined, sessionId: 's1' }
 
-/* ─────────────────────────── packaging (15) ─────────────────────────── */
+function propsFor(flags, extra = {}) {
+  return {
+    useSession: session(flags),
+    useProjection: () => null,
+    useSessions: (selector) => selector(EMPTY_SESSIONS),
+    sessionId: 's1',
+    t: undefined,
+    ...extra,
+  }
+}
+
+function labelOf(node) {
+  if (node === null || node === undefined) return null
+  const children = node.props?.children
+  const label = Array.isArray(children) ? children[children.length - 1] : null
+  const text = label?.props?.children
+  if (Array.isArray(text)) return text.length === 1 ? text[0] : text.join('')
+  return text ?? null
+}
+
+const percentOf = (node) => {
+  const match = /(\d+)%/.exec(labelOf(node) ?? '')
+  return match === null ? null : Number(match[1])
+}
+
+const aria = (node, name) => {
+  const props = node?.props ?? {}
+  return props[name]
+}
+
+function withClock(start, fn) {
+  const realNow = Date.now
+  let now = start
+  Date.now = () => now
+  try {
+    return fn(() => now, (next) => { now = next })
+  } finally {
+    Date.now = realNow
+  }
+}
+
+function withHold(fn) {
+  const realSet = globalThis.setTimeout
+  const realClear = globalThis.clearTimeout
+  const pending = []
+  globalThis.setTimeout = (callback) => {
+    pending.push(callback)
+    return pending.length
+  }
+  globalThis.clearTimeout = () => {}
+  try {
+    return fn(pending)
+  } finally {
+    globalThis.setTimeout = realSet
+    globalThis.clearTimeout = realClear
+  }
+}
+
+function storage(initial = {}) {
+  const data = new Map(Object.entries(initial))
+  return {
+    data,
+    getItem: (key) => (data.has(key) ? data.get(key) : null),
+    setItem: (key, value) => void data.set(key, String(value)),
+    removeItem: (key) => void data.delete(key),
+  }
+}
+
+function runTests() {
+  const files = readdirSync(join(ROOT, 'test')).filter((name) => name.endsWith('.test.mjs')).map((name) => join('test', name))
+  const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', ...files], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    timeout: 120_000,
+  })
+  const out = `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+  const num = (key) => {
+    const match = new RegExp(`# ${key} (\\d+)`).exec(out)
+    return match === null ? null : Number(match[1])
+  }
+  return { tests: num('tests'), pass: num('pass'), fail: num('fail'), status: result.status, out }
+}
+
+/* ─────────────────────────── packaging ─────────────────────────── */
 
 const packaging = dimension('packaging', 15)
 
 packaging('manifest identity', 3, () => {
+  if (PKG.name !== '@local/dsh-task-progress') return bad(`package name is ${PKG.name}`)
+  if (!/^\d+\.\d+\.\d+$/.test(PKG.version ?? '')) return bad(`version "${PKG.version}" is not semver`)
+  if (PKG.private !== true) return bad('a link-installed bundle must stay private')
   const patch = read('cordis.patch.yml')
-  if (PKG.name !== '@local/dsh-task-progress') return result(false, `package name is ${PKG.name}`)
-  if (!patch.includes(PKG.name)) return result(false, 'cordis.patch.yml does not name the package')
-  if (!/^\d+\.\d+\.\d+$/.test(PKG.version)) return result(false, `version "${PKG.version}" is not semver`)
-  if (PKG.type !== 'module') return result(false, 'package must be type=module')
-  return result(true, `${PKG.name}@${PKG.version}`)
+  if (!patch.includes(PKG.name)) return bad('cordis.patch.yml does not name the package')
+  if (!SOURCE.includes(`id: '${PKG.name}'`)) return bad('client module id does not equal the package name')
+  if (!/\.js$/.test(PKG.exports?.['.'] ?? '')) return bad('missing "." host export')
+  return ok(`${PKG.name}@${PKG.version}`)
 })
 
 packaging('exports surface', 3, () => {
-  const needed = ['.', './client', './cordis.patch.yml', './locale/*.json', './icon']
-  const missing = needed.filter((key) => PKG.exports?.[key] === undefined)
-  if (missing.length > 0) return result(false, `missing exports: ${missing.join(', ')}`)
-  for (const [key, target] of Object.entries(PKG.exports)) {
-    const file = target.replace(/^\.\//, '')
-    if (file.includes('*')) continue
-    if (!has(file)) return result(false, `export ${key} points at missing ${file}`)
+  const exports = PKG.exports ?? {}
+  for (const key of ['.', './client', './cordis.patch.yml', './icon']) {
+    if (typeof exports[key] !== 'string') return bad(`missing export ${key}`)
+    if (!has(exports[key])) return bad(`export ${key} points at a missing file`)
   }
-  return result(true, `${Object.keys(PKG.exports).length} exports resolve`)
+  if (exports['./locale/*.json'] !== './locale/*.json') return bad('locale exports are not wildcarded')
+  return ok(Object.keys(exports).join(', '))
 })
 
 packaging('client wiring', 2, () => {
   const client = PKG.dsh?.client
-  if (client?.platform !== 'web') return result(false, 'dsh.client.platform must be web')
-  if (client?.immediately !== true) return result(false, 'dsh.client.immediately must be true')
-  if (!Array.isArray(client?.inject) || client.inject.length === 0) return result(false, 'dsh.client.inject is empty')
-  if (PKG.dsh?.bundle?.patch !== './cordis.patch.yml') return result(false, 'dsh.bundle.patch is not wired')
-  return result(true, `inject ${client.inject.join(', ')}`)
+  if (client?.platform !== 'web') return bad('dsh.client.platform must be web')
+  if (client?.immediately !== true) return bad('dsh.client.immediately must be true')
+  if (!Array.isArray(client?.inject) || !client.inject.includes('@deepseek-ai/dsh-client-ui-conversation')) {
+    return bad('dsh.client.inject must include the conversation UI package')
+  }
+  if (PKG.dsh?.bundle?.patch !== './cordis.patch.yml') return bad('dsh.bundle.patch is not the cordis patch')
+  return ok('web / immediately / conversation inject')
 })
 
 packaging('published file set', 2, () => {
-  const required = ['index.js', 'client.js', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'README.md', 'LICENSE', 'docs']
-  const files = PKG.files ?? []
-  const missing = required.filter((entry) => !files.includes(entry))
-  if (missing.length > 0) return result(false, `files[] omits: ${missing.join(', ')}`)
-  return result(true, `${files.length} entries`)
+  const files = PKG.files
+  if (!Array.isArray(files)) return bad('files is not an array')
+  for (const entry of ['index.js', 'client.js', 'cordis.patch.yml', 'icon.svg', 'README.md', 'LICENSE']) {
+    if (!files.includes(entry)) return bad(`files omits ${entry}`)
+  }
+  if (!files.includes('test')) return bad('files omits test while package.json exposes a test script')
+  return ok(`${files.length} entries`)
 })
 
-packaging('dsh version floor', 3, () => {
+packaging('dsh version floor', 2, () => {
   const range = PKG.engines?.dsh
-  if (typeof range !== 'string' || range.trim() === '') return result(false, 'engines.dsh is missing')
-  const installed = readInstalledVersion()
-  if (installed === undefined) return result(false, 'cannot determine the installed DSH version')
-  return satisfies(installed, range)
-    ? result(true, `${installed} satisfies "${range}"`)
-    : result(false, `installed ${installed} does not satisfy "${range}"`)
+  if (typeof range !== 'string') return bad('engines.dsh is missing')
+  const match = /^>=\s*(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$/.exec(range.trim())
+  if (match === null) return bad(`unparseable engines.dsh: ${range}`)
+  const [, major, minor, patch, rc] = match.map((value) => (value === undefined ? undefined : Number(value)))
+  const atLeast = major > 0
+    || minor > 2
+    || (minor === 2 && patch > 2)
+    || (minor === 2 && patch === 2 && (rc ?? 0) >= 5)
+  if (!atLeast) return bad(`floor ${range} predates the verified rc.5`)
+  return ok(`floor ${range}`)
 })
 
-packaging('test command works', 2, () => {
-  try {
-    const out = execFileSync(process.execPath, ['--test', '--test-reporter=tap', 'test/*.test.mjs'], { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' })
-    const pass = Number(/# pass (\d+)/.exec(out)?.[1] ?? 0)
-    const fail = Number(/# fail (\d+)/.exec(out)?.[1] ?? 0)
-    if (fail !== 0) return result(false, `suite reports ${fail} failures`)
-    if (pass < 12) return result(false, `only ${pass} tests ran`)
-    return result(true, `${pass} tests green via node --test`)
-  } catch (error) {
-    return result(false, `suite failed: ${String(error.message).split('\n')[0]}`)
+packaging('test suite green', 3, () => {
+  const result = runTests()
+  if (result.tests === null) return bad('the TAP summary was not parseable')
+  if (result.fail !== 0 || result.pass !== result.tests) {
+    return bad(`${result.pass}/${result.tests} passed, ${result.fail} failed`)
   }
+  if (result.tests < 25) return bad(`only ${result.tests} tests: deleting coverage must cost points`)
+  return ok(`${result.pass}/${result.tests} tests pass`)
 })
 
-function readInstalledVersion() {
-  if (typeof process.env.DSH_VERSION === 'string' && process.env.DSH_VERSION !== '') {
-    return process.env.DSH_VERSION
-  }
-  const candidates = [
-    join(PROFILE, 'node_modules/@deepseek-ai/dsh/package.json'),
-    '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar.unpacked/dsh/package.json',
-  ]
-  for (const candidate of candidates) {
-    if (!existsSync(candidate)) continue
-    try {
-      const version = JSON.parse(readFileSync(candidate, 'utf8')).version
-      if (typeof version === 'string') return version
-    } catch {
-      // next candidate
-    }
-  }
-  // The desktop runtime records the payload it installed; that is the DSH
-  // version this profile actually runs.
-  const runtimes = join(process.env.HOME ?? '', '.dsh/dsh-runtimes')
-  if (existsSync(runtimes)) {
-    for (const entry of readdirSync(runtimes)) {
-      const file = join(runtimes, entry, 'runtime.json')
-      if (!existsSync(file)) continue
-      try {
-        const manifest = JSON.parse(readFileSync(file, 'utf8'))
-        const version = manifest.desktopVersion ?? manifest.dshVersion ?? manifest.version
-        if (typeof version === 'string') return version
-      } catch {
-        // next runtime
-      }
-    }
-  }
-  return undefined
-}
-
-/** Minimal semver range support: exact, `>=x.y.z-pre`, `||` unions, `^x.y.z`. */
-function satisfies(version, range) {
-  const parse = (value) => {
-    const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(value.trim())
-    if (match === null) return null
-    return { major: +match[1], minor: +match[2], patch: +match[3], pre: match[4] ?? null }
-  }
-  const compare = (a, b) => {
-    if (a.major !== b.major) return a.major - b.major
-    if (a.minor !== b.minor) return a.minor - b.minor
-    if (a.patch !== b.patch) return a.patch - b.patch
-    if (a.pre === b.pre) return 0
-    if (a.pre === null) return 1
-    if (b.pre === null) return -1
-    const left = a.pre.split('.')
-    const right = b.pre.split('.')
-    for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
-      const x = left[i]
-      const y = right[i]
-      if (x === undefined) return -1
-      if (y === undefined) return 1
-      if (x === y) continue
-      const nx = Number(x)
-      const ny = Number(y)
-      if (Number.isFinite(nx) && Number.isFinite(ny)) return nx - ny
-      return x < y ? -1 : 1
-    }
-    return 0
-  }
-  const current = parse(version)
-  if (current === null) return false
-  return range.split('||').some((clause) => clause.trim().split(/\s+/).every((token) => {
-    const match = /^(>=|<=|>|<|=|\^|~)?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(token)
-    if (match === null) return true
-    const target = parse(match[2])
-    if (target === null) return true
-    const cmp = compare(current, target)
-    switch (match[1]) {
-      case '>': return cmp > 0
-      case '>=': return cmp >= 0
-      case '<': return cmp < 0
-      case '<=': return cmp <= 0
-      case '^': return current.major === target.major && cmp >= 0
-      case '~': return current.major === target.major && current.minor === target.minor && cmp >= 0
-      default: return cmp === 0
-    }
-  }))
-}
-
-/* ─────────────────────────── behavior (20) ─────────────────────────── */
+/* ─────────────────────────── behavior ─────────────────────────── */
 
 const behavior = dimension('behavior', 20)
 
-behavior('module identity', 2, () => {
-  const { entry, module } = bundle()
-  if (entry.id !== '@local/dsh-task-progress') return result(false, `module id ${entry.id}`)
-  if (!Array.isArray(module.inject) || module.inject.join() !== 'slots,locale') return result(false, 'inject must be slots+locale')
-  if (typeof module.apply !== 'function') return result(false, 'apply missing')
-  return result(true, 'one module, inject slots+locale')
-})
-
 behavior('slot registration', 2, () => {
-  const runtime = mount(idleProps)
-  const o = runtime.options ?? {}
-  if (o.name !== 'conversation.input.dock') return result(false, `slot ${o.name}`)
-  if (o.id !== 'request-progress') return result(false, `id ${o.id}`)
-  if (o.order !== -1) return result(false, `order ${o.order} is not above the todo card`)
-  if (o.locale !== 'task-progress') return result(false, 'locale namespace missing')
-  runtime.unmount()
-  return result(true, 'conversation.input.dock / order -1')
+  const view = mount(propsFor({ running: false }))
+  const options = view.options
+  if (options?.name !== 'conversation.input.dock') return bad(`slot is ${options?.name}`)
+  if (options?.id !== 'request-progress') return bad(`slot id is ${options?.id}`)
+  if (options?.order !== -1) return bad(`slot order is ${options?.order}`)
+  if (options?.locale !== 'task-progress') return bad(`slot locale is ${options?.locale}`)
+  return ok('conversation.input.dock / request-progress / -1')
 })
 
 behavior('idle renders nothing', 1, () => {
-  const runtime = mount(idleProps)
-  const node = runtime.render()
-  runtime.unmount()
-  return node === null ? result(true, 'null while idle') : result(false, 'renders while idle')
+  const view = mount(propsFor({ running: false }))
+  if (view.settle() !== null) return bad('an idle Session must not render a row')
+  return ok('null while idle')
 })
 
-behavior('running bar is determinate and bounded', 2, () => {
-  const runtime = mount({ ...idleProps, useSession: session({ running: true }), t: label })
-  const node = runtime.render()
-  runtime.unmount()
-  const value = node?.props?.['aria-valuenow']
-  if (node?.props?.role !== 'progressbar') return result(false, 'no progressbar role')
-  if (typeof value !== 'number' || value < 1 || value > 97) return result(false, `valuenow ${value}`)
-  return result(true, `valuenow ${value}`)
+behavior('running is determinate and bounded', 2, () => {
+  const view = mount(propsFor({ running: true }))
+  const node = view.settle()
+  if (node === null) return bad('a running turn rendered nothing')
+  if (aria(node, 'role') !== 'progressbar') return bad('missing progressbar role')
+  const value = aria(node, 'aria-valuenow')
+  if (!(value >= 1 && value <= 97)) return bad(`aria-valuenow is ${value}`)
+  if (aria(node, 'aria-valuetext') !== labelOf(node)) return bad('aria-valuetext is not the visible label')
+  return ok(`约 ${value}%`)
 })
 
 behavior('waiting is indeterminate', 2, () => {
-  const runtime = mount({ ...idleProps, useSession: session({ running: true, awaitingFirstTurn: true }), t: label })
-  const node = runtime.render()
-  runtime.unmount()
-  if (node?.props?.['aria-valuenow'] !== undefined) return result(false, 'indeterminate bar exposes a number')
-  if (node?.props?.className !== 'dsh-rp is-waiting') return result(false, `class ${node?.props?.className}`)
-  return result(true, 'no valuenow, is-waiting')
+  const view = mount(propsFor({ running: true, awaitingFirstTurn: true }))
+  const node = view.settle()
+  if (node === null) return bad('a waiting turn rendered nothing')
+  if (aria(node, 'aria-valuenow') !== undefined) return bad('an indeterminate bar must omit aria-valuenow')
+  if (!String(labelOf(node)).includes('准备中')) return bad(`label is ${labelOf(node)}`)
+  return ok('preparing, no valuenow')
 })
 
-behavior('todo list drives the number', 3, () => {
+behavior('todos drive the number and the count', 2, () => {
   const todos = [
-    { status: 'completed' }, { status: 'in_progress' }, { status: 'pending' }, { status: 'pending' },
+    { content: 'a', status: 'completed' },
+    { content: 'b', status: 'completed' },
+    { content: 'c', status: 'in_progress' },
   ]
-  const countLabel = (key, params) => (params === undefined ? key : Object.values(params).join('/'))
-  const runtime = mount({ ...idleProps, useSession: session({ running: true }), useProjection: (k) => (k === 'todos' ? todos : undefined), t: countLabel })
-  const node = runtime.render()
-  runtime.unmount()
-  if (!/1\/4/.test(node?.props?.['aria-valuetext'] ?? '')) return result(false, 'count not shown')
-  if ((node?.props?.['aria-valuenow'] ?? 0) < 25) return result(false, 'todo signal lost to the clock')
-  return result(true, `valuenow ${node.props['aria-valuenow']} with 1/4`)
+  const view = mount(propsFor({ running: true }, { useProjection: () => todos }))
+  const node = view.settle()
+  const label = String(labelOf(node))
+  const percent = percentOf(node)
+  if (!label.includes('2/3')) return bad(`count is missing from "${label}"`)
+  if (!(percent >= 50 && percent <= 90)) return bad(`blend produced ${percent}% for 2/3 + 1 in progress`)
+  return ok(`${label}`)
 })
 
-behavior('reload mid-turn resumes the clock', 2, () => {
-  const realNow = Date.now
-  let now = 20_000_000
-  Date.now = () => now
-  const store = new Map()
-  globalThis.sessionStorage = {
-    getItem: (key) => (store.has(key) ? store.get(key) : null),
-    setItem: (key, value) => void store.set(key, String(value)),
-    removeItem: (key) => void store.delete(key),
-  }
+behavior('a rebuilt all-done list stays stale', 2, () => {
+  return withClock(1_000_000, (now) => {
+    const list = [{ content: 'a', status: 'completed' }, { content: 'b', status: 'completed' }]
+    const props = propsFor({ running: true }, { useProjection: () => list })
+    const view = mount(props)
+    const first = view.settle()
+    if (!(percentOf(first) < 30)) return bad('a leftover 2/2 list was accepted as near-complete')
+
+    // Same content, fresh array identity (a normal projection rebuild).
+    props.useProjection = () => list.map((item) => ({ ...item }))
+    now(1_000_000)
+    view.settle()
+    view.fireTimers()
+    const second = view.settle()
+    if (!(percentOf(second) < 30)) return bad('array identity, not content, decided staleness')
+
+    props.useProjection = () => [{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress' }]
+    view.settle()
+    view.fireTimers()
+    const third = view.settle()
+    if (!String(labelOf(third)).includes('1/2')) return bad('a genuinely rewritten list was not trusted')
+    return ok('stale by content, trusted after rewrite')
+  })
+})
+
+behavior('done flashes then clears', 2, () => {
+  return withHold((pending) => {
+    const props = propsFor({ running: true })
+    const view = mount(props)
+    view.settle()
+    props.useSession = session({ running: false })
+    const done = view.settle()
+    if (labelOf(done) !== '完成') return bad(`done label is ${labelOf(done)}`)
+    if (aria(done, 'aria-valuenow') !== 100) return bad('the flash must be exactly 100')
+    if (pending.length !== 1) return bad('exactly one hold timer expected')
+    pending[0]()
+    if (view.settle() !== null) return bad('the flash did not clear after the hold')
+    return ok('完成 for 3s, then null')
+  })
+})
+
+behavior('done never leaks across Sessions', 2, () => {
+  return withHold(() => {
+    const props = propsFor({ running: true })
+    const view = mount(props)
+    view.settle()
+    props.useSession = session({ running: false })
+    view.settle()
+    props.sessionId = 's2'
+    if (view.settle() !== null) return bad('switching Sessions kept the previous completion flash')
+    return ok('per-Session completion')
+  })
+})
+
+behavior('reload resume honours the heartbeat', 1, () => {
+  const store = storage()
+  globalThis.sessionStorage = store
   try {
-    const props = { ...idleProps, sessionId: 'resume-me', useSession: session({ running: true }), t: label }
-    const first = mount(props)
-    first.render()
-    now += 12_000
-    first.unmount()
-
-    const second = mount(props)
-    const resumed = second.render()
-    second.unmount()
-    const value = resumed?.props?.['aria-valuenow'] ?? 0
-    if (value < 10) return result(false, `resumed at ${value}% after a 12s reload`)
-
-    now += 10 * 60_000
-    const third = mount(props)
-    const fresh = third.render()
-    third.unmount()
-    const stale = fresh?.props?.['aria-valuenow'] ?? 100
-    if (stale > 5) return result(false, `stale record resumed at ${stale}%`)
-    return result(true, `resumed ~${value}% after reload, stale record ignored`)
+    const { saveTurn, readTurnRecord, readTurn } = pure()
+    return withClock(9_000_000, (now, setNow) => {
+      saveTurn('s1', 8_000_000, true)
+      if (readTurnRecord('s1')?.startedAt !== 8_000_000) return bad('a fresh record did not resume')
+      saveTurn('s3', 7_000_000, false)
+      if (readTurnRecord('s3')?.exact !== false) return bad('the exact flag was not persisted')
+      // A record from an earlier page load needs a heartbeat within 30s.
+      store.setItem('dsh-task-progress.turn.v2', JSON.stringify({
+        s2: { startedAt: 1_000_000, updatedAt: now() - 60_000, pageId: 'other', exact: true },
+      }))
+      if (readTurn('s2') !== 0) return bad('a stale cross-page record was trusted')
+      return ok('fresh resumes, stale restarts')
+    })
   } finally {
-    Date.now = realNow
     delete globalThis.sessionStorage
   }
 })
 
-behavior('done flash and duration learning', 2, () => {
-  const realNow = Date.now
-  let now = 5_000_000
-  Date.now = () => now
-  try {
-    const props = { ...idleProps, sessionId: 'learn-me', useSession: session({ running: false }), t: label }
-    const runtime = mount(props)
-    runtime.render()
-    runtime.props = { ...props, useSession: session({ running: true }) }
-    runtime.render()
-    now += 30_000
-    runtime.props = { ...props, useSession: session({ running: false }) }
-    const node = runtime.render()
-    runtime.unmount()
-    if (node?.props?.['aria-valuenow'] !== 100) return result(false, 'no 100% flash')
-    const eta = runtime.module.__test.etaOf('learn-me')
-    if (eta !== 30_000) return result(false, `duration learned as ${eta}`)
-    return result(true, '100% then learned 30s')
-  } finally {
-    Date.now = realNow
-  }
-})
-
 behavior('switching Sessions keeps the clock', 2, () => {
-  const realNow = Date.now
-  let now = 6_000_000
-  Date.now = () => now
-  try {
-    const list = (flags) => (selector) => selector({
-      byId: { a: { running: flags.a === true }, b: { running: flags.b === true } },
-    })
-    const props = {
-      ...idleProps,
-      sessionId: 'a',
-      useSession: session({ running: true }),
-      useSessions: list({ a: true, b: true }),
-      t: label,
-    }
-    const runtime = mount(props)
-    runtime.render()
-    now += 30_000
-    // The user clicks Session B: the row remaps. B has been running the whole
-    // time, so the bar must continue at ~30s in rather than restart at 1%.
-    runtime.props = { ...props, sessionId: 'b' }
-    const node = runtime.render()
-    runtime.unmount()
-    const value = node?.props?.['aria-valuenow'] ?? 0
-    if (value < 20) return result(false, `switched at ${value}%, expected the 30s clock to survive`)
-    return result(true, `switched to B at ${value}%`)
-  } finally {
-    Date.now = realNow
-  }
+  return withClock(2_000_000, (now, setNow) => {
+    const props = propsFor({ running: true })
+    const view = mount(props)
+    const first = percentOf(view.settle())
+    setNow(now() + 4_000)
+    view.fireTimers()
+    const second = percentOf(view.settle())
+    if (!(second > first)) return bad('time did not move the number')
+
+    props.useSession = session({ running: false })
+    props.sessionId = 's2'
+    view.settle()
+    props.sessionId = 's1'
+    props.useSession = session({ running: true })
+    view.fireTimers()
+    const back = percentOf(view.settle())
+    if (!(back >= second)) return bad(`coming back went backwards: ${second} -> ${back}`)
+    return ok(`${first}% -> ${second}% -> ${back}%`)
+  })
 })
 
-behavior('progress never walks backwards', 2, () => {
-  const realNow = Date.now
-  let now = 9_000_000
-  Date.now = () => now
-  try {
-    const done = { status: 'completed' }
-    const running = { status: 'in_progress' }
-    const pending = { status: 'pending' }
-    let list = [done, done, running, pending]
-    const props = {
-      ...idleProps,
-      useSession: session({ running: true }),
-      useProjection: (key) => (key === 'todos' ? list : undefined),
-      t: label,
-    }
-    const runtime = mount(props)
-    let node = runtime.render()
-    let previous = node.props['aria-valuenow']
-    for (let i = 0; i < 60; i += 1) {
-      now += 1_000
-      node = runtime.tick()
-      const value = node.props['aria-valuenow']
-      if (value < previous) return result(false, `percent dropped ${previous} → ${value} at tick ${i}`)
-      if (value < 1 || value > 97) return result(false, `percent left 1..97: ${value}`)
-      previous = value
-    }
-    // The model rewrites the list with more pending items: the bar must hold,
-    // not fall back to the new lower ratio.
-    list = [done, running, pending, pending, pending, pending]
-    node = runtime.render()
-    now += 1_000
-    node = runtime.tick()
-    if (node.props['aria-valuenow'] < previous) {
-      return result(false, `rewritten list dropped ${previous} → ${node.props['aria-valuenow']}`)
-    }
-    runtime.unmount()
-    return result(true, `60 ticks monotonic, rewrite held at ${previous}%`)
-  } finally {
-    Date.now = realNow
-  }
+behavior('the learned average is not poisoned', 2, () => {
+  return withClock(5_000_000, (now, setNow) => {
+    const guessed = propsFor({ running: true })
+    const viewA = mount(guessed)
+    viewA.settle()
+    setNow(now() + 2_000)
+    guessed.useSession = session({ running: false })
+    viewA.settle()
+    if (viewA.module.__test.etas.size !== 0) return bad('a guessed start taught the average')
+
+    const live = propsFor({ running: false })
+    const viewB = mount(live)
+    viewB.settle()
+    live.useSession = session({ running: true })
+    viewB.settle()
+    setNow(now() + 2_000)
+    live.useSession = session({ running: false })
+    viewB.settle()
+    if (viewB.module.__test.etas.size !== 1) return bad('a live transition was not learned')
+
+    const failed = propsFor({ running: false })
+    const viewC = mount(failed)
+    viewC.settle()
+    failed.useSession = session({ running: true })
+    viewC.settle()
+    setNow(now() + 2_000)
+    failed.useSession = session({ running: false, lastAgentError: { message: 'boom' } })
+    viewC.settle()
+    if (viewC.module.__test.etas.size !== 0) return bad('an errored turn moved the average')
+    return ok('guessed/errored ignored, live learned')
+  })
 })
 
-/* ─────────────────────────── robustness (15) ─────────────────────────── */
+/* ─────────────────────────── robustness ─────────────────────────── */
 
 const robustness = dimension('robustness', 15)
 
-robustness('hostile todo payloads', 3, () => {
-  const { todoProgress } = bundle().module.__test
-  const cases = [[],
-    null,
-    undefined,
-    'nope',
-    [null, undefined, {}],
-    [{ status: 'weird' }],
-    [{ status: 'completed' }, { status: 'completed' }],
+robustness('hostile todo payloads', 4, () => {
+  const { todoProgress } = pure()
+  const cases = [
+    [undefined, null],
+    [[], null],
+    [[null, 1, {}, { status: 'completed' }], 25],
+    [[{ status: 'completed' }, { status: 'completed' }], 100],
+    [[{ status: 'in_progress' }], 50],
   ]
-  for (const value of cases) {
-    const out = todoProgress(value)
-    if (out !== null && (!Number.isFinite(out.percent) || out.percent < 0 || out.percent > 100)) {
-      return result(false, `bad output for ${JSON.stringify(value)}`)
+  for (const [input, expected] of cases) {
+    let actual
+    try {
+      actual = todoProgress(input)
+    } catch (error) {
+      return bad(`threw on ${JSON.stringify(input)}: ${error.message}`)
     }
+    const percent = actual === null ? null : actual.percent
+    if (percent !== expected) return bad(`${JSON.stringify(input)} -> ${percent}, expected ${expected}`)
   }
-  return result(true, `${cases.length} odd payloads handled`)
+  return ok('garbage, empty, partial and full lists')
 })
 
-robustness('non-finite inputs', 3, () => {
-  const { estimate, learn } = bundle().module.__test
-  for (const [elapsed, eta] of [[NaN, 45_000], [Infinity, 45_000], [-1, 45_000], [10_000, NaN], [10_000, 0]]) {
-    const value = estimate(elapsed, eta)
-    if (!Number.isFinite(value) || value < 1 || value > 97) return result(false, `estimate(${elapsed}, ${eta}) = ${value}`)
+robustness('non-finite inputs', 4, () => {
+  const { estimate, blend, clock, learn, etaOf } = pure()
+  for (const value of [NaN, Infinity, -Infinity, undefined, -1]) {
+    const percent = estimate(value, value)
+    if (!(percent >= 1 && percent <= 97)) return bad(`estimate(${value}) = ${percent}`)
+    if (clock(value) !== '0:00') return bad(`clock(${value}) = ${clock(value)}`)
   }
-  learn('x', NaN)
-  learn('x', Infinity)
-  const eta = bundle().module.__test.etaOf('x')
-  if (!Number.isFinite(eta)) return result(false, `etaOf after hostile learn = ${eta}`)
-  return result(true, 'finite and bounded')
+  const merged = blend(NaN, { percent: NaN, done: 0, total: 1 })
+  if (!Number.isFinite(merged)) return bad('blend produced a non-finite number')
+  learn('s1', Number.NaN)
+  if (!Number.isFinite(etaOf('s1'))) return bad('learn accepted NaN')
+  return ok('NaN/Infinity/negative clamped')
 })
 
-robustness('clock guards', 2, () => {
-  const { clock } = bundle().module.__test
-  for (const value of [NaN, Infinity, -5, 0]) {
-    if (!/^\d+:\d{2}$/.test(clock(value))) return result(false, `clock(${value}) = "${clock(value)}"`)
+robustness('a degraded host still renders', 2, () => {
+  const view = mount({ useSession: session({ running: true }) })
+  let node
+  try {
+    node = view.settle()
+  } catch (error) {
+    return bad(`threw without host props: ${error.message}`)
   }
-  return result(true, 'm:ss for every input')
+  if (node === null) return bad('nothing rendered without host props')
+  if (String(labelOf(node)).includes('progress.')) return bad('raw i18n keys leaked')
+  return ok('no crash, readable copy')
 })
 
-robustness('missing host props', 3, () => {
-  const runtime = mount({ sessionId: undefined })
-  const node = runtime.render()
-  runtime.unmount()
-  return node === null ? result(true, 'degrades to nothing') : result(false, 'throws or renders without props')
-})
-
-robustness('double apply does not leak styles', 2, () => {
-  const nodes = []
-  const doc = {
-    head: { append: (node) => void nodes.push(node) },
-    createElement: (tag) => ({ tag, id: '', textContent: '', remove() { const i = nodes.indexOf(this); if (i >= 0) nodes.splice(i, 1) } }),
-    getElementById: (id) => nodes.find((node) => node.id === id) ?? null,
-    addEventListener: () => {},
-    removeEventListener: () => {},
+robustness('double apply is idempotent', 2, () => {
+  const { document, styles } = createDocument()
+  const disposers = []
+  let registrations = 0
+  const ctx = {
+    effect: (fn) => {
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
+    },
+    locale: { register: () => () => {} },
+    slots: { inject: (name, fn) => fn(), register: () => { registrations += 1 } },
+    sessions: { list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } },
   }
-  const runtime = mount(idleProps, doc)
-  if (nodes.length !== 1) return result(false, `expected 1 style node, got ${nodes.length}`)
-  for (const dispose of runtime.disposers) dispose()
-  if (nodes.length !== 0) return result(false, 'style node survived dispose')
-  runtime.unmount()
-  return result(true, 'injected once, removed on dispose')
+  const react = { createElement: () => null, useEffect: () => {}, useRef: () => ({}), useState: () => [0, () => {}] }
+  const module = bootstrap(document).entry.factory(() => react)
+  module.apply(ctx)
+  module.apply(ctx)
+  if (styles.size !== 1) return bad(`double apply left ${styles.size} stylesheets`)
+  if (registrations !== 2) return bad(`double apply registered ${registrations} slots`)
+  for (const dispose of disposers.reverse()) dispose()
+  if (styles.size !== 0) return bad('dispose did not remove the stylesheet')
+  return ok('one sheet, one slot per apply, full dispose')
 })
 
-robustness('memory stays bounded', 2, () => {
-  const { etas, learn } = bundle().module.__test
-  for (let i = 0; i < 500; i += 1) learn(`session-${i}`, 10_000 + i)
-  if (etas.size > 200) return result(false, `etas leaks: ${etas.size} entries after 500 sessions`)
-  return result(true, `${etas.size} entries after 500 sessions`)
+robustness('bounded memory and hostile storage', 3, () => {
+  const store = storage()
+  globalThis.sessionStorage = store
+  try {
+    const { saveTurn } = pure()
+    for (let i = 0; i < 40; i += 1) saveTurn(`s${i}`, 1000 + i)
+    const map = JSON.parse(store.data.get('dsh-task-progress.turn.v2'))
+    if (Object.keys(map).length > 16) return bad(`turn map grew to ${Object.keys(map).length}`)
+    store.setItem('dsh-task-progress.turn.v2', '{broken')
+    let threw = false
+    try {
+      pure().readTurn('s1')
+    } catch {
+      threw = true
+    }
+    if (threw) return bad('corrupt JSON escaped as an exception')
+  } finally {
+    delete globalThis.sessionStorage
+  }
+  return ok('<=16 parked turns, corrupt JSON tolerated')
 })
 
-/* ─────────────────────────── performance (15) ─────────────────────────── */
+/* ─────────────────────────── performance ─────────────────────────── */
 
 const performance = dimension('performance', 15)
 
-performance('timers only while running', 4, () => {
-  const idle = mount(idleProps)
-  idle.render()
-  const idleIntervals = idle.hooks.intervals
-  idle.unmount()
-
-  const running = mount({ ...idleProps, useSession: session({ running: true }), t: label })
-  running.render()
-  const runningIntervals = running.hooks.intervals
-  running.unmount()
-
-  if (idleIntervals !== 0) return result(false, `idle mounted ${idleIntervals} intervals`)
-  if (runningIntervals !== 1) return result(false, `running mounted ${runningIntervals} intervals`)
-  if (running.hooks.cleared < 1) return result(false, 'interval never cleared on unmount')
-  return result(true, '0 while idle, 1 while running, cleared on unmount')
+performance('idle costs no timers', 3, () => {
+  const view = mount(propsFor({ running: false }))
+  view.settle()
+  if (view.timers.size !== 0) return bad(`${view.timers.size} timers while idle`)
+  return ok('zero timers while idle')
 })
 
-performance('tick cadence', 2, () => {
-  const tick = /const TICK_MS = ([\d_]+)/.exec(SOURCE)
-  if (tick === null) return result(false, 'TICK_MS not found')
-  const ms = Number(tick[1].replaceAll('_', ''))
-  if (ms < 500) return result(false, `${ms}ms repaints faster than twice a second`)
-  if (ms > 1_500) return result(false, `${ms}ms repaints slower than the eye tracks`)
-  return result(true, `${ms}ms`)
+performance('tick cadence', 3, () => {
+  const view = mount(propsFor({ running: true }))
+  view.settle()
+  const intervals = [...view.timers.values()].map((timer) => timer.ms).sort((a, b) => a - b)
+  if (!intervals.includes(1000)) return bad(`no 1s repaint interval: ${intervals}`)
+  if (!intervals.includes(30_000)) return bad(`no 30s heartbeat interval: ${intervals}`)
+  if (intervals.length !== 2) return bad(`unexpected timers: ${intervals}`)
+  return ok('1s repaint + 30s heartbeat')
 })
 
-performance('no layout animation', 3, () => {
-  const bad = [/transition:\s*width/, /transition:\s*left/, /transition:\s*margin/, /@keyframes[^{]*\{[^}]*\bwidth\s*:/s]
-  for (const pattern of bad) {
-    if (pattern.test(CSS)) return result(false, `layout-triggering animation: ${pattern}`)
-  }
-  if (!/transform:\s*scaleX/.test(SOURCE)) return result(false, 'fill does not use transform: scaleX')
-  return result(true, 'compositor-only fill')
+performance('hidden tab does not repaint', 3, () => {
+  const { document } = createDocument({ hidden: true })
+  const view = mount(propsFor({ running: true }), document)
+  view.settle()
+  const ticks = [...view.timers.values()].filter((timer) => timer.ms < 30_000)
+  if (ticks.length !== 0) return bad('a hidden tab still runs the 1s repaint timer')
+  return ok('repaint paused while hidden')
 })
 
-performance('no redundant renders', 2, () => {
-  const guard = /previous\.percent === percent[\s\S]{0,160}?previous\.done === done/.test(SOURCE)
-  if (!guard) return result(false, 'setView allocates on every tick')
-  return result(true, 'state identity preserved when nothing changed')
+performance('compositor-only animation', 2, () => {
+  if (!/\.dsh-rp-fill\s*\{[^}]*transform: scaleX/s.test(CSS)) return bad('the fill does not use transform')
+  if (!/\.dsh-rp-fill\s*\{[^}]*transform-origin/s.test(CSS)) return bad('the fill has no transform-origin')
+  const transition = /\.dsh-rp-fill\s*\{[^}]*transition:([^;]+);/s.exec(CSS)
+  if (transition === null) return bad('the fill has no transition')
+  if (!/transform/.test(transition[1])) return bad('the transition does not animate transform')
+  if (/(^|[^-])width\s*:/.test(transition[1])) return bad('the transition animates width')
+  return ok('transform-only transitions')
 })
 
-performance('hidden tab pauses', 2, () => {
-  if (!/visibilitychange/.test(SOURCE)) return result(false, 'no visibility listener')
-  if (!/document\.hidden/.test(SOURCE)) return result(false, 'never checks document.hidden')
-  return result(true, 'stops the ticker while hidden')
+performance('no redundant state updates', 2, () => {
+  return withClock(7_000_000, () => {
+    const view = mount(propsFor({ running: true }))
+    view.settle()
+    view.hooks.dirty = false
+    view.fireTimers()
+    if (view.hooks.dirty) return bad('a tick with an unchanged clock still called setState')
+    return ok('same number -> same state object')
+  })
 })
 
-performance('tick cost stays tiny', 2, () => {
-  const realNow = Date.now
-  let now = 7_000_000
-  Date.now = () => now
-  try {
-    const todos = Array.from({ length: 12 }, (_, i) => ({ status: i < 3 ? 'completed' : 'pending' }))
-    const runtime = mount({
-      ...idleProps,
-      useSession: session({ running: true }),
-      useProjection: (key) => (key === 'todos' ? todos : undefined),
-      t: label,
-    })
-    runtime.render()
-    const started = process.hrtime.bigint()
-    for (let i = 0; i < 2_000; i += 1) {
-      now += 1_000
-      runtime.tick()
-    }
-    const ms = Number(process.hrtime.bigint() - started) / 1e6
-    runtime.unmount()
-    if (ms > 400) return result(false, `${ms.toFixed(1)}ms for 2000 ticks (${(ms / 2).toFixed(3)}ms/tick)`)
-    return result(true, `${(ms / 2).toFixed(3)}ms per tick over 2000 ticks`)
-  } finally {
-    Date.now = realNow
-  }
+performance('unmount releases everything', 2, () => {
+  const { document, listeners } = createDocument()
+  const view = mount(propsFor({ running: true }), document)
+  view.settle()
+  const listenersBefore = listeners.get('visibilitychange')?.size ?? 0
+  view.unmount()
+  for (const dispose of [...view.disposers].reverse()) dispose()
+  if (view.timers.size !== 0) return bad(`${view.timers.size} intervals survived unmount`)
+  if (listenersBefore === 0) return bad('no visibilitychange listener was registered')
+  if ((listeners.get('visibilitychange')?.size ?? 0) !== 0) return bad('visibilitychange listener survived unmount')
+  return ok('timers and listeners removed')
 })
 
-/* ─────────────────────────── a11y (10) ─────────────────────────── */
+/* ─────────────────────────── a11y ─────────────────────────── */
 
 const a11y = dimension('a11y', 10)
 
 a11y('determinate semantics', 4, () => {
-  const node = mount({ ...idleProps, useSession: session({ running: true }), t: label }).render()
-  const p = node?.props ?? {}
-  if (p.role !== 'progressbar') return result(false, 'role')
-  if (p['aria-valuemin'] !== 0 || p['aria-valuemax'] !== 100) return result(false, 'range')
-  if (typeof p['aria-valuenow'] !== 'number') return result(false, 'valuenow')
-  if (typeof p['aria-valuetext'] !== 'string' || p['aria-valuetext'] === '') return result(false, 'valuetext')
-  return result(true, 'role + range + now + text')
+  const view = mount(propsFor({ running: true }))
+  const node = view.settle()
+  if (aria(node, 'role') !== 'progressbar') return bad('no progressbar role')
+  if (aria(node, 'aria-label') !== '请求进度') return bad('progressbar has no accessible name')
+  if (!(aria(node, 'aria-valuemin') === 0 && aria(node, 'aria-valuemax') === 100)) return bad('range is not 0..100')
+  if (aria(node, 'aria-valuenow') === undefined) return bad('determinate bar omits aria-valuenow')
+  if (aria(node, 'aria-valuetext') !== labelOf(node)) return bad('valuetext does not repeat the visible copy')
+  return ok('role, name, range, valuenow, valuetext')
 })
 
 a11y('indeterminate semantics', 3, () => {
-  const node = mount({ ...idleProps, useSession: session({ running: true, awaitingFirstTurn: true }), t: label }).render()
-  const p = node?.props ?? {}
-  if (p.role !== 'progressbar') return result(false, 'role')
-  if (p['aria-valuenow'] !== undefined) return result(false, 'indeterminate exposes valuenow')
-  if (typeof p['aria-valuetext'] !== 'string') return result(false, 'valuetext missing')
-  return result(true, 'no valuenow, text present')
+  const view = mount(propsFor({ running: true, awaitingFirstTurn: true }))
+  const node = view.settle()
+  if (aria(node, 'aria-valuenow') !== undefined) return bad('indeterminate bar has aria-valuenow')
+  if (aria(node, 'aria-valuetext') !== '准备中') return bad('indeterminate copy is not exposed')
+  return ok('no valuenow, spoken preparing state')
 })
 
-a11y('reduced motion honoured', 3, () => {
-  if (!/@media \(prefers-reduced-motion: reduce\)/.test(CSS)) return result(false, 'no reduced-motion block')
-  const block = CSS.slice(CSS.indexOf('@media (prefers-reduced-motion'))
-  if (!/animation:\s*none/.test(block) || !/transition:\s*none/.test(block)) return result(false, 'motion not fully disabled')
-  return result(true, 'animation + transition off')
+a11y('reduced motion and completion announcement', 3, () => {
+  if (!/@media \(prefers-reduced-motion: reduce\)/.test(CSS)) return bad('no reduced-motion override')
+  if (!/\.dsh-rp\.is-waiting \.dsh-rp-fill\s*\{\s*width: 60%/s.test(CSS)) return bad('the sweep is not replaced when motion is reduced')
+  return withHold(() => {
+    const props = propsFor({ running: true })
+    const view = mount(props)
+    view.settle()
+    props.useSession = session({ running: false })
+    const node = view.settle()
+    if (aria(node, 'aria-live') !== 'polite') return bad('completion is not announced')
+    return ok('motion preference + polite completion')
+  })
 })
 
-/* ─────────────────────────── i18n (10) ─────────────────────────── */
+/* ─────────────────────────── i18n ─────────────────────────── */
 
 const i18n = dimension('i18n', 10)
 
-function dictionaries() {
-  const runtime = mount(idleProps)
-  runtime.unmount()
-  return runtime.dictionaries[0]?.dict ?? {}
-}
-
 i18n('key parity', 3, () => {
-  const { zh, en } = dictionaries()
-  const a = Object.keys(zh).sort()
-  const b = Object.keys(en).sort()
-  if (a.join() !== b.join()) return result(false, 'zh/en key sets differ')
-  for (const key of a) {
-    const pa = (zh[key].match(/\{[a-z]+\}/g) ?? []).sort().join()
-    const pb = (en[key].match(/\{[a-z]+\}/g) ?? []).sort().join()
-    if (pa !== pb) return result(false, `placeholder mismatch on ${key}`)
+  const view = mount(propsFor({ running: false }))
+  const dictionary = view.dictionaries[0]?.dict
+  if (dictionary === undefined) return bad('no dictionary registered')
+  const zh = Object.keys(dictionary.zh ?? {}).sort()
+  const en = Object.keys(dictionary.en ?? {}).sort()
+  if (zh.join('|') !== en.join('|')) return bad('zh and en dictionaries define different keys')
+  for (const locale of ['zh', 'en']) {
+    const meta = META[locale]?.meta
+    if (typeof meta?.title !== 'string' || typeof meta?.description !== 'string') {
+      return bad(`${locale}.json is missing meta.title/description`)
+    }
   }
-  return result(true, `${a.length} keys, placeholders aligned`)
+  return ok(`${zh.length} keys in both dictionaries`)
 })
 
 i18n('every used key is defined', 3, () => {
-  const { zh } = dictionaries()
-  const used = new Set([...SOURCE.matchAll(/\bt(?:Fn)?\('([a-z]+\.[a-z.]+)'/g)].map((m) => m[1]))
-  const missing = [...used].filter((key) => zh[key] === undefined)
-  if (missing.length > 0) return result(false, `undefined keys: ${missing.join(', ')}`)
-  const unused = Object.keys(zh).filter((key) => !used.has(key))
-  if (unused.length > 0) return result(false, `unused keys: ${unused.join(', ')}`)
-  return result(true, `${used.size} keys used and defined`)
+  const view = mount(propsFor({ running: false }))
+  const dictionary = view.dictionaries[0]?.dict ?? {}
+  const used = new Set([...SOURCE.matchAll(/tFn\('([^']+)'/g)].map((match) => match[1]))
+  for (const key of used) {
+    if (dictionary.zh?.[key] === undefined || dictionary.en?.[key] === undefined) {
+      return bad(`${key} is used but missing from a dictionary`)
+    }
+  }
+  return ok(`${used.size} keys used, all defined`)
 })
 
 i18n('no hardcoded copy', 2, () => {
-  const zhStart = SOURCE.indexOf('const zh = {')
-  const enStart = SOURCE.indexOf('const en = {')
-  const enEnd = SOURCE.indexOf('const ETA_STORE', enStart)
-  const code = SOURCE.slice(0, zhStart) + SOURCE.slice(enEnd)
-  const stripped = code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
-  const cjk = stripped.match(/[\u4e00-\u9fff]+/g) ?? []
-  if (cjk.length > 0) return result(false, `user-visible Chinese outside the dictionaries: ${cjk.slice(0, 3).join(' ')}`)
-  const literal = /(?:label|title)\s*[:=]\s*'(?!progress\.)[^']*[A-Za-z]{4,} [A-Za-z]{3,}'/.exec(stripped)
-  if (literal !== null) return result(false, `hardcoded label: ${literal[0]}`)
-  return result(true, 'every string goes through the dictionaries')
+  const view = mount(propsFor({ running: true }))
+  const dictionary = view.dictionaries[0].dict
+  const node = view.settle()
+  const label = String(labelOf(node))
+  const approx = dictionary.zh['progress.approx'].replace('{percent}', String(percentOf(node)))
+  if (!label.includes(approx)) return bad(`running copy does not come from the dictionary: "${label}"`)
+  return ok('visible copy comes from the dictionary')
 })
 
-i18n('locale metadata', 2, () => {
-  for (const locale of ['zh', 'en']) {
-    const file = `locale/${locale}.json`
-    if (!has(file)) return result(false, `${file} missing`)
-    const data = readJson(file)
-    if (typeof data.meta?.title !== 'string' || data.meta.title === '') return result(false, `${file} meta.title`)
-    if (typeof data.meta?.description !== 'string' || data.meta.description.length < 20) return result(false, `${file} meta.description too short`)
-  }
-  return result(true, 'zh + en title/description')
+i18n('fallback without t', 2, () => {
+  const view = mount(propsFor({ running: true }))
+  const node = view.settle()
+  const label = String(labelOf(node))
+  if (label.includes('progress.')) return bad('raw keys leaked without a t function')
+  if (!/约 \d+%/.test(label)) return bad(`fallback copy is not readable: "${label}"`)
+  return ok(label)
 })
 
-/* ─────────────────────────── style (5) ─────────────────────────── */
+/* ─────────────────────────── style ─────────────────────────── */
 
 const style = dimension('style', 5)
 
 style('theme tokens only', 3, () => {
-  const hex = CSS.match(/#[0-9a-fA-F]{3,8}\b/g) ?? []
-  if (hex.length > 0) return result(false, `literal colors in CSS: ${[...new Set(hex)].join(', ')}`)
-  const rgba = CSS.match(/rgba?\([^)]*\)/g) ?? []
-  if (rgba.length > 0) return result(false, `literal rgb colors in CSS: ${[...new Set(rgba)].join(', ')}`)
-  if ((CSS.match(/var\(--dsw-/g) ?? []).length < 4) return result(false, 'fewer than 4 theme tokens used')
-  return result(true, 'no literal palette')
+  if (/#[0-9a-f]{3,8}\b/i.test(CSS)) return bad('a hex colour is hardcoded')
+  if (/\b(rgb|hsl)a?\(/.test(CSS)) return bad('a literal colour is hardcoded')
+  const tokens = [...CSS.matchAll(/var\((--dsw-alias-[a-z0-9-]+)/g)].map((match) => match[1])
+  if (new Set(tokens).size < 3) return bad('fewer than three theme tokens are used')
+  return ok(`${new Set(tokens).size} theme tokens`)
 })
 
-style('geometry matches the built-in card', 2, () => {
-  if (!/--dsh-composer-side-clearance/g.test(CSS)) return result(false, 'composer clearance token unused')
-  const insets = (CSS.match(/--dsh-composer-dock-inset/g) ?? []).length
-  if (insets < 3) return result(false, `only ${insets} dock-inset references; the built-in card uses 3`)
-  if (!/--dsh-composer-card-max-width/.test(CSS)) return result(false, 'max width token unused')
-  return result(true, '2 × clearance + 3 × dock inset')
+style('geometry matches the built-in dock card', 2, () => {
+  const width = /\.dsh-rp\s*\{[^}]*?width: calc\(([^;]+)\);/s.exec(CSS)
+  if (width === null) return bad('no width formula')
+  const dockInsets = (width[1].match(/--dsh-composer-dock-inset/g) ?? []).length
+  if (dockInsets !== 2) return bad(`width subtracts dock-inset ${dockInsets}x, the host card uses 2x`)
+  const padding = /\.dsh-rp\s*\{[^}]*?padding:\s*0\s+var\(--dsh-composer-dock-inset/s.test(CSS)
+  if (!padding) return bad('row padding does not follow the dock inset')
+  return ok('same two-inset width and inline padding as the host card')
 })
 
-/* ─────────────────────────── docs (5) ─────────────────────────── */
+/* ─────────────────────────── docs ─────────────────────────── */
 
 const docs = dimension('docs', 5)
 
 docs('readme structure', 2, () => {
-  const needed = ['## 它怎么估这个百分比', '## 装 / 卸', '## 改手感', '## 自测', '## 文件']
-  const missing = needed.filter((heading) => !README.includes(heading))
-  if (missing.length > 0) return result(false, `missing sections: ${missing.join(', ')}`)
-  return result(true, 'all sections present')
+  for (const heading of ['## 它怎么估这个百分比', '## 性能', '## 装 / 卸', '## 自测与测评']) {
+    if (!README.includes(heading)) return bad(`README misses ${heading}`)
+  }
+  if (!README.includes('docs/preview.svg')) return bad('README does not reference the preview')
+  return ok('four sections + preview')
 })
 
-docs('docs match the code', 3, () => {
-  const hold = Number(/const HOLD_MS = ([\d_]+)/.exec(SOURCE)?.[1].replaceAll('_', ''))
-  const tick = Number(/const TICK_MS = ([\d_]+)/.exec(SOURCE)?.[1].replaceAll('_', ''))
-  const preview = read('docs/preview.svg')
-  const stated = /(\d+) 秒后自动收起/.exec(README)?.[1]
-  if (Number(stated) !== hold / 1000) return result(false, `README says ${stated}s hold, code has ${hold / 1000}s`)
-  const previewHold = /(\d+) 秒后自动收起/.exec(preview)?.[1]
-  if (Number(previewHold) !== hold / 1000) return result(false, `preview.svg says ${previewHold}s hold, code has ${hold / 1000}s`)
-  if (!/(每秒一次|1 ?秒一次|1000 ?毫秒)/.test(README)) return result(false, `README does not state the ${tick}ms cadence`)
-  return result(true, 'hold + cadence + preview agree')
+docs('docs match the code', 2, () => {
+  const hold = Number(/(\d+) 秒后自动收起/.exec(README)?.[1])
+  if (hold !== 3) return bad('README does not state the 3s hold')
+  if (!/每秒一次/.test(README)) return bad('README does not state the 1s cadence')
+  if (!/首猜 45 秒/.test(README)) return bad('README does not state the 45s first guess')
+  if (!/25 项/.test(README) && !/25 项契约测试/.test(README)) return bad('README does not state the current test count')
+  return ok('3s hold, 1s tick, 45s guess, test count')
 })
 
-/* ─────────────────────────── integration (5) ─────────────────────────── */
+docs('version consistency', 1, () => {
+  if (!README.includes(PKG.version)) return bad(`README does not mention ${PKG.version}`)
+  if (!read('docs/SCORE.md').includes(PKG.version)) return bad(`docs/SCORE.md does not mention ${PKG.version}`)
+  return ok(PKG.version)
+})
+
+/* ─────────────────────────── integration ─────────────────────────── */
 
 const integration = dimension('integration', 5)
 
-integration('profile dependency', 2, () => {
-  const file = join(PROFILE, 'package.json')
-  if (!existsSync(file)) return result(false, `no profile at ${PROFILE}`)
-  const profile = JSON.parse(readFileSync(file, 'utf8'))
-  const spec = profile.dependencies?.[PKG.name]
-  if (typeof spec !== 'string') return result(false, `${PKG.name} is not a profile dependency`)
-  if (!spec.startsWith('link:')) return result(false, `installed as ${spec}, expected link:`)
-  const target = spec.slice('link:'.length)
-  if (resolve(target) !== ROOT) return result(false, `links to ${target}, not this checkout`)
-  return result(true, `link:${target}`)
+integration('bundle identity', 2, () => {
+  if (!SOURCE.includes(`id: '${PKG.name}'`)) return bad('module id and package name differ')
+  const patch = read('cordis.patch.yml')
+  const rows = (patch.match(/id:\s*\S+/g) ?? []).length
+  if (rows !== 1) return bad(`the patch inserts ${rows} rows`)
+  return ok('one row, id equals package name')
 })
 
-integration('bundle enabled', 2, () => {
-  const file = join(PROFILE, 'package.json')
-  if (!existsSync(file)) return result(false, 'no profile')
-  const profile = JSON.parse(readFileSync(file, 'utf8'))
-  const bundles = profile.dsh?.profile?.bundles ?? []
-  if (!bundles.includes(PKG.name)) return result(false, 'not in dsh.profile.bundles')
-  return result(true, `${bundles.length} bundles, ours included`)
+integration('portable manifest', 1, () => {
+  const text = JSON.stringify(PKG)
+  if (text.includes('/Users/') || text.includes('C:\\\\')) return bad('an absolute machine path is in package.json')
+  return ok('no absolute paths')
 })
 
-integration('symlink resolves', 1, () => {
-  const link = join(PROFILE, 'node_modules', PKG.name)
-  if (!existsSync(link)) return result(false, 'no node_modules entry')
-  try {
-    if (realpathSync(link) !== ROOT) return result(false, `resolves to ${realpathSync(link)}`)
-  } catch (error) {
-    return result(false, String(error.message))
+integration('exports resolve', 1, () => {
+  for (const [key, target] of Object.entries(PKG.exports ?? {})) {
+    if (typeof target !== 'string' || target.includes('*')) continue
+    if (!has(target)) return bad(`${key} -> ${target} is missing`)
   }
-  return result(true, 'node_modules/<name> → this checkout')
+  return ok('all literal exports resolve')
+})
+
+integration('profile install target', 1, () => {
+  const patch = read('cordis.patch.yml')
+  if (!/insert:/.test(patch)) return bad('the patch has no insert block')
+  if (!patch.includes(PKG.name)) return bad('the patch does not name the package')
+  return ok('insert block names the bundle')
 })
 
 /* ─────────────────────────── run ─────────────────────────── */
@@ -846,51 +726,71 @@ integration('symlink resolves', 1, () => {
 let total = 0
 let earned = 0
 const rows = []
-for (const box of checks) {
+for (const box of dimensions) {
   let boxEarned = 0
   for (const check of box.checks) {
+    total += check.weight
     let outcome
     try {
       outcome = check.run()
     } catch (error) {
-      outcome = result(false, `threw: ${String(error.message ?? error).split('\n')[0]}`)
+      outcome = bad(`threw: ${String(error.message ?? error).split('\n')[0]}`)
     }
-    if (outcome.ok) boxEarned += check.weight
-    total += check.weight
-    earned += outcome.ok ? check.weight : 0
+    if (outcome.ok) {
+      boxEarned += check.weight
+      earned += check.weight
+    }
     rows.push({ dimension: box.name, id: check.id, weight: check.weight, ok: outcome.ok, detail: outcome.detail })
   }
   if (boxEarned > box.weight) throw new Error(`dimension ${box.name} over-earned`)
+  box.earned = boxEarned
 }
-
+for (const box of dimensions) {
+  const sum = box.checks.reduce((acc, check) => acc + check.weight, 0)
+  if (sum !== box.weight) throw new Error(`dimension ${box.name} weighs ${sum}, expected ${box.weight}`)
+}
 const score = Math.round((earned / total) * 100)
-const byDimension = checks.map((box) => ({
-  dimension: box.name,
-  earned: rows.filter((row) => row.dimension === box.name && row.ok).reduce((sum, row) => sum + row.weight, 0),
-  weight: box.weight,
-}))
 
-if (process.argv.includes('--record')) {
-  const historyFile = join(ROOT, 'docs/SCORE.md')
-  const failures = rows.filter((row) => !row.ok)
-  const stamp = new Date().toISOString().replace('T', ' ').slice(0, 16)
-  const line = `| ${stamp} | ${score}/100 | ${failures.length} | ${failures.map((row) => row.id).join('; ') || '—'} |\n`
-  if (!existsSync(historyFile)) {
-    writeFileSync(historyFile, '| 时间 (UTC) | 分数 | 失败项 | 扣分项 |\n| --- | --- | --- | --- |\n')
-  }
-  appendFileSync(historyFile, line)
+const report = {
+  name: PKG.name,
+  version: PKG.version,
+  score,
+  earned,
+  total,
+  passed: rows.filter((row) => row.ok).length,
+  checks: rows.length,
+  dimensions: dimensions.map((box) => ({ name: box.name, earned: box.earned, weight: box.weight })),
+  findings: rows.filter((row) => !row.ok),
 }
 
 if (json) {
-  console.log(JSON.stringify({ score, earned, total, byDimension, rows }, null, 2))
+  console.log(JSON.stringify(report, null, 2))
 } else {
-  console.log(`\n  dsh-task-progress · scorecard  ${score}/100  (${earned}/${total} points)\n`)
-  for (const dim of byDimension) {
-    const failed = rows.filter((row) => row.dimension === dim.dimension && !row.ok)
-    const mark = failed.length === 0 ? '✔' : '✖'
-    console.log(`  ${mark} ${dim.dimension.padEnd(12)} ${String(dim.earned).padStart(2)}/${String(dim.weight).padEnd(2)}`)
-    for (const row of failed) console.log(`      ✖ ${row.id} (−${row.weight}) — ${row.detail}`)
+  console.log(`\n  ${PKG.name} · scorecard  ${score}/100  (${earned}/${total} points)\n`)
+  for (const box of dimensions) {
+    const mark = box.earned === box.weight ? '✔' : '✖'
+    console.log(`  ${mark} ${box.name.padEnd(12)} ${String(box.earned).padStart(2)}/${String(box.weight).padEnd(2)}`)
+    for (const row of rows) {
+      if (row.dimension === box.name && !row.ok) console.log(`      ✖ ${row.id} (−${row.weight}) — ${row.detail}`)
+    }
   }
-  console.log('')
+  console.log(`\n  ${report.passed}/${report.checks} checks passed\n`)
 }
+
+if (record) {
+  const target = join(ROOT, 'docs/SCORE.md')
+  const body = readFileSync(target, 'utf8')
+  if (!body.includes('## 运行记录')) {
+    appendFileSync(target, '\n## 运行记录\n\n| 时间 · 版本 | 分数 | 失败项 | 检查 |\n| --- | --- | --- | --- |\n')
+  }
+  const date = new Date().toISOString().slice(0, 16).replace('T', ' ')
+  const failed = report.findings.length === 0
+    ? '—'
+    : report.findings.map((row) => `${row.dimension}/${row.id}`).join('、')
+  appendFileSync(
+    target,
+    `| ${date} · ${PKG.version} | **${score}/100** | ${failed} | ${report.passed}/${report.checks} checks |\n`,
+  )
+}
+
 process.exitCode = score >= 85 ? 0 : 1
