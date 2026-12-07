@@ -94,7 +94,7 @@ test('a running turn renders one determinate progressbar with a label', () => {
   assert.equal(node.props.role, 'progressbar')
   assert.equal(node.props.className, 'dsh-rp is-running')
   assert.equal(typeof node.props['aria-valuenow'], 'number')
-  assert.ok(node.props['aria-valuenow'] >= 1 && node.props['aria-valuenow'] <= 97)
+  assert.ok(node.props['aria-valuenow'] >= 1 && node.props['aria-valuenow'] <= 99)
   assert.match(node.props['aria-valuetext'], /^progress\.approx\(\d+\)$/)
   runtime.unmount()
 })
@@ -169,7 +169,7 @@ test('a finished turn flashes 100 and learns its duration', () => {
     assert.equal(node.props.className, 'dsh-rp is-done')
     assert.equal(node.props['aria-valuenow'], 100)
     assert.equal(node.props['aria-valuetext'], 'progress.done')
-    assert.equal(runtime.module.__test.etaOf('s1'), 20_000, 'the turn duration is learned')
+    assert.equal(runtime.module.__test.etas.get('s1').avg, 20_000, 'the turn duration is learned')
     runtime.unmount()
   } finally {
     Date.now = realNow
@@ -198,13 +198,13 @@ test('switching Sessions keeps the clock of a turn that started elsewhere', () =
     const runtime = mount(props)
     assert.ok(runtime.settle() !== null)
 
-    now += 30_000
+    now += 240_000
     // Switch to B: the row remaps, but the tracker has been counting B since
-    // the first snapshot, so the bar picks up 30s in, not at 1%.
+    // the first snapshot, so the bar picks up 240s in, not at 1%.
     runtime.props = { ...props, sessionId: 'b' }
     const node = runtime.settle()
     const value = node?.props?.['aria-valuenow'] ?? 0
-    assert.ok(value > 20, `B resumed at ${value}% after a 30s switch`)
+    assert.ok(value > 15, `B resumed at ${value}% after a 240s switch`)
     runtime.unmount()
   } finally {
     Date.now = realNow
@@ -217,11 +217,11 @@ test('the time curve rises monotonically and never claims completion', () => {
   for (const elapsed of [0, 5_000, 22_500, 45_000, 90_000, 300_000, 3_600_000]) {
     const value = estimate(elapsed, 45_000)
     assert.ok(value >= previous, `monotonic at ${elapsed}`)
-    assert.ok(value >= 1 && value <= 97, `bounds at ${elapsed}`)
+    assert.ok(value >= 1 && value <= 99, `bounds at ${elapsed}`)
     previous = value
   }
-  assert.ok(estimate(22_500, 45_000) >= 50, 'half the ETA is already past half')
-  assert.ok(estimate(45_000, 45_000) >= 75, 'the ETA reads as most of the way')
+  assert.ok(estimate(22_500, 45_000) >= 35, 'half the ETA is already past a third')
+  assert.ok(estimate(45_000, 45_000) >= 60, 'the ETA reads as most of the way')
 })
 
 test('todos count completed fully and the running item half', () => {
@@ -294,16 +294,19 @@ test('the parked turn start survives a switch and a reload, but not a crash', ()
 
 test('learning clamps averages and ignores noise', () => {
   const { learn, etaOf } = pure()
-  assert.equal(etaOf('fresh'), 45_000, 'first guess')
+  assert.equal(etaOf('fresh'), 900_000, 'the tool-timeout budget is the floor')
   learn('a', 20_000)
   learn('a', 40_000)
-  assert.equal(etaOf('a'), 30_000, '0.5 * 20000 + 0.5 * 40000')
+  assert.equal(etaOf('a'), 900_000, 'a short average never undercuts a full tool window')
+  learn('z', 600_000)
+  learn('z', 3_000_000)
+  assert.equal(etaOf('z'), 3_300_000, 'the slow high-water is padded, not just the average')
   learn('d', 1_000)
-  assert.equal(etaOf('d'), 6_000, 'very quick turns clamp to the floor')
+  assert.equal(etaOf('d'), 900_000, 'very quick turns do not undercut the floor')
   learn('b', 50)
   assert.equal(etaOf('b'), etaOf('*'), 'too-short turns are ignored; the cross-session pace answers instead')
   assert.notEqual(etaOf('b'), 50, 'the ignored sample never reaches any average')
-  learn('c', 9_999_999)
-  assert.equal(etaOf('c'), 900_000, 'the average is clamped')
+  learn('c', 99_999_999)
+  assert.equal(etaOf('c'), 10_800_000, 'the budget is clamped to three hours')
   assert.equal(etaOf('never-seen'), etaOf('*'), 'a brand-new Session starts from the measured pace')
 })

@@ -1,20 +1,41 @@
 # Changelog
 
-## 0.4.0 — 2026-12-07
+## 0.4.1 — 2026-12-07
 
-等待确认时不再空转。
+在 0.3.1 的保守时间口径上补「等待你确认」。
 
 ### Added
 
 - 读取 `useSessionStatus` 的 `pendingInteraction`：审批 / 问题 / 计划确认期间，行切换为
-  琥珀色「等待你确认」，副文案带原因（悬停可见全文），百分比冻结、不再朝 97% 爬。
-- 这段人类等待时间从显示计时中扣除；整轮不进入平均耗时样本，避免一次审批把之后的
-  ETA 拖长。
-- 行根节点带 `data-dsh-rp` 版本标记，线上可直接确认加载的是哪一版。
+  琥珀色「等待你确认」，副文案带原因（悬停可见全文），百分比冻结、不再朝 99% 爬。
+- 等待时间从显示计时中扣除；整轮不进入平均耗时样本，避免一次审批把之后的预算拖长。
+- 行根节点带 `data-dsh-rp` 版本标记，评分脚本校验它与 `package.json` 一致。
+
+### Fixed
+
+- 0.4.0 的树覆盖了并行合入的 0.3.1 时间模型。0.4.1 以 0.3.1 为基座重放等待确认逻辑，
+  15 分钟工具窗口、99% 封顶、慢轮次高水位全部保留。
+
+### Tests
+
+- 29 项契约测试；45 项评分检查（新增 blocked 轮次与 `VERSION` 一致性）。
+
+## 0.3.1 — 2026-12-07
+
+Merged onto 0.3.0 (rc.1 / narrow-screen / contrast / error state) and replaced the time
+model with the conservative “count every tool timeout” budget.
 
 ### Changed
 
-- 测试 28 项；评分脚本新增 blocked 轮次与 `VERSION` 一致性检查。
+- Every turn budget floors at **15 minutes** — persistent bash 5 min + `jobs.wait` 10 min —
+  so a long tool can no longer freeze the bar near completion.
+- Learned average ×1.5 and a per-Session slow-turn high-water ×1.1 (0.8 decay per turn);
+  budget ceiling 3 hours.
+- Running ceiling 97% → **99%**, percentages round up; `100%` only on a real finish.
+- Stall threshold 2.5× average → **4× conservative budget**; copy is “比预计更久” /
+  “Longer than expected”. Error turns keep their red “出错” state (≤99%).
+- A 30-minute turn reads about 86% and keeps moving; it no longer freezes at 97%.
+- 28 tests, 45 hermetic checks, mutation-tested (94–96 on each regression).
 
 ## 0.3.0 — 2026-12-07
 

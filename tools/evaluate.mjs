@@ -204,7 +204,7 @@ packaging('test suite green', 3, () => {
   if (result.fail !== 0 || result.pass !== result.tests) {
     return bad(`${result.pass}/${result.tests} passed, ${result.fail} failed`)
   }
-  if (result.tests < 25) return bad(`only ${result.tests} tests: deleting coverage must cost points`)
+  if (result.tests < 28) return bad(`only ${result.tests} tests: deleting coverage must cost points`)
   return ok(`${result.pass}/${result.tests} tests pass`)
 })
 
@@ -228,15 +228,36 @@ behavior('idle renders nothing', 1, () => {
   return ok('null while idle')
 })
 
-behavior('running is determinate and bounded', 2, () => {
+behavior('running is determinate and bounded', 1, () => {
   const view = mount(propsFor({ running: true }))
   const node = view.settle()
   if (node === null) return bad('a running turn rendered nothing')
   if (aria(node, 'role') !== 'progressbar') return bad('missing progressbar role')
   const value = aria(node, 'aria-valuenow')
-  if (!(value >= 1 && value <= 97)) return bad(`aria-valuenow is ${value}`)
+  if (!(value >= 1 && value <= 99)) return bad(`aria-valuenow is ${value}`)
   if (aria(node, 'aria-valuetext') !== labelOf(node)) return bad('aria-valuetext is not the visible label')
   return ok(`约 ${value}%`)
+})
+
+behavior('a long turn never freezes at the old cap', 1, () => {
+  return withClock(1_000_000, (now, setNow) => {
+    const view = mount(propsFor({ running: true }))
+    view.settle()
+    // Twice the conservative 15 minute tool budget: still clearly running.
+    setNow(now() + 30 * 60_000)
+    view.fireTimers()
+    const node = view.settle()
+    const value = aria(node, 'aria-valuenow')
+    if (!(value >= 80 && value <= 98)) return bad(`two budget windows read ${value}%`)
+    if (String(node.props.className).includes('stalled')) return bad('a 30 minute turn is already labelled stalled')
+    if (value === 97) return bad('the old hard 97 cap is back')
+    // Three windows is still inside the overrun allowance.
+    setNow(now() + 15 * 60_000)
+    view.fireTimers()
+    const later = view.settle()
+    if (String(later.props.className).includes('stalled')) return bad('a 45 minute turn is already labelled stalled')
+    return ok(`${value}% after two budget windows, still moving`)
+  })
 })
 
 behavior('waiting is indeterminate', 2, () => {
@@ -344,7 +365,7 @@ behavior('switching Sessions keeps the clock', 2, () => {
     const props = propsFor({ running: true })
     const view = mount(props)
     const first = percentOf(view.settle())
-    setNow(now() + 4_000)
+    setNow(now() + 240_000)
     view.fireTimers()
     const second = percentOf(view.settle())
     if (!(second > first)) return bad('time did not move the number')
@@ -370,6 +391,12 @@ behavior('the learned average is not poisoned', 2, () => {
     guessed.useSession = session({ running: false })
     viewA.settle()
     if (viewA.module.__test.etas.size !== 0) return bad('a guessed start taught the average')
+    if (viewA.module.__test.etaOf('fresh') < 900_000) return bad('the tool-timeout budget is below one full tool window')
+    viewA.module.__test.learn('__slow__', 600_000)
+    viewA.module.__test.learn('__slow__', 3_000_000)
+    if (viewA.module.__test.etaOf('__slow__') !== 3_300_000) {
+      return bad('the slow-turn high-water is not padded (one fast, one 50 minute turn)')
+    }
 
     const live = propsFor({ running: false })
     const viewB = mount(live)
@@ -442,11 +469,12 @@ robustness('non-finite inputs', 4, () => {
   const { estimate, blend, clock, learn, etaOf } = pure()
   for (const value of [NaN, Infinity, -Infinity, undefined, -1]) {
     const percent = estimate(value, value)
-    if (!(percent >= 1 && percent <= 97)) return bad(`estimate(${value}) = ${percent}`)
+    if (!(percent >= 1 && percent <= 99)) return bad(`estimate(${value}) = ${percent}`)
     if (clock(value) !== '0:00') return bad(`clock(${value}) = ${clock(value)}`)
   }
   const merged = blend(NaN, { percent: NaN, done: 0, total: 1 })
   if (!Number.isFinite(merged)) return bad('blend produced a non-finite number')
+  if (estimate(90 * 60_000, 900_000) !== 99) return bad('a long turn does not approach 99')
   learn('s1', Number.NaN)
   if (!Number.isFinite(etaOf('s1'))) return bad('learn accepted NaN')
   return ok('NaN/Infinity/negative clamped')
@@ -701,12 +729,13 @@ docs('docs match the code', 2, () => {
   const hold = Number(/(\d+) 秒后自动收起/.exec(README)?.[1])
   if (hold !== 3) return bad('README does not state the 3s hold')
   if (!/每秒一次/.test(README)) return bad('README does not state the 1s cadence')
-  if (!/首猜 45 秒/.test(README)) return bad('README does not state the 45s first guess')
-  if (!/28 项/.test(README)) return bad('README does not state the current test count')
+  if (!/15 分钟/.test(README)) return bad('README does not state the 15 minute tool-timeout budget')
+  if (!/99%/.test(README)) return bad('README does not state the 99% running cap')
+  if (!/29 项/.test(README)) return bad('README does not state the current test count')
   if (!/出错/.test(README)) return bad('README does not state the failed-turn state')
-  if (!/forced-colors/.test(README)) return bad('README does not state the forced-colors adaptation')
   if (!/等待你确认/.test(README)) return bad('README does not state the blocked-on-you state')
-  return ok('3s hold, 1s tick, 45s guess, 28 tests, error/blocked/contrast')
+  if (!/forced-colors/.test(README)) return bad('README does not state the forced-colors adaptation')
+  return ok('3s hold, 1s tick, 15min budget, 99% cap, 29 tests, error/blocked/contrast')
 })
 
 docs('version consistency', 1, () => {
